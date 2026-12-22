@@ -21,7 +21,7 @@ local HttpService = game:GetService("HttpService")
 
 local GUI_NAME = "CurlyAnimImporter"
 local SETTINGS_FILE = "CurlyAnimImporter_settings.json"
-local SETTINGS_VERSION = 6
+local SETTINGS_VERSION = 7
 
 local R15_NAMES = {
 	Head = true, UpperTorso = true, LowerTorso = true,
@@ -72,7 +72,7 @@ local DEFAULTS = {
 	refreshTimeline = true,
 	rig = "AUTO", sourceRig = "AUTO",
 	loopMode = "ON", priority = "AUTO",
-	maxKeyframes = 0, optimize = false, fixAxes = true, mirror = false,
+	maxKeyframes = 400, optimize = false, fixAxes = true, mirror = false,
 	accent = "Indigo", scale = 1,
 }
 local settings = {}
@@ -424,12 +424,14 @@ local function realTimeSample(rig, id)
 
 	local raw = {}
 	local dur = math.min(animTrack.Length, 30)
-	local start, lastT = os.clock(), -1
+	local start, lastT, nextSample = os.clock(), -1, 0
+	local sampleStep = 1 / 30 -- 30fps is enough for editor keyframes and avoids huge instance bursts.
 	while animTrack.IsPlaying and animTrack.TimePosition <= dur do
 		local t = animTrack.TimePosition
-		if #raw == 0 or t > lastT + 0.0005 then
+		if t + 0.0005 >= nextSample and t > lastT + 0.0005 then
 			table.insert(raw, { time = t, data = readTransforms(rig) })
 			lastT = t
+			nextSample = t + sampleStep
 		end
 		if #raw > 3000 or os.clock() - start > dur + 5 then break end
 		checkCancel()
@@ -817,6 +819,7 @@ local function currentCameraPose(seq, dp)
 end
 
 local function writeSequence(samples, meta, targetType)
+	if type(samples) ~= "table" or #samples == 0 then error("No animation samples to write", 0) end
 	local rig = findActiveRig(targetType)
 	local bones = {}
 	if rig then
@@ -875,10 +878,15 @@ local function writeSequence(samples, meta, targetType)
 		end
 	end)
 
-	-- Written in one go (no yielding)
+	-- Build in batches. A Keyframe plus its Pose tree is expensive; a single
+	-- uninterrupted loop can freeze the client on long clips.
 	local used, written = {}, 0
 	local ok, err = pcall(function()
-		for _, s in ipairs(samples) do
+		for sampleIndex, s in ipairs(samples) do
+			if sampleIndex > 1 and sampleIndex % 8 == 0 then
+				checkCancel()
+				task.wait()
+			end
 			-- The game reads the keyframe NAME as its time, so names must be unique numbers
 			local kname = string.format("%.3f", s.time)
 			if used[kname] then continue end
