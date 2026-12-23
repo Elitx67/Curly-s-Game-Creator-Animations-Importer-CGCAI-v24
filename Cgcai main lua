@@ -1,5 +1,5 @@
 --[[
-    Curly's Game Creator - Animations Importer v27 (+ Animation Inspector)
+    Curly's Game Creator - Animations Importer v28 (+ Animation Inspector + Community Store)
     Imports any Roblox animation ID (or catalog emote) into the "Custom Animation Creator" editor.
 
     How it works
@@ -12,6 +12,7 @@
          timeline, Finish and Load work as usual.
       4. Tracks recent IDs, favorites, per-game (PlaceId) profiles and detects editor rig changes.
       5. Animation Inspector: Playing / Character / Game / Library tabs with 3D preview and management.
+      6. Community Store (Store tab): publish, search and preview shared animations (Firebase).
 ]]
 
 local KSP = game:GetService("KeyframeSequenceProvider")
@@ -1672,7 +1673,7 @@ label(header, "▶", 11, Color3.new(1, 1, 1), Enum.Font.GothamBold, {
 label(header, "Curly's Game Creator", 13, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 42, 0, 5), Size = UDim2.new(1, -170, 0, 17),
 })
-local subtitle = label(header, "Animations Importer v27", 10, COLORS.muted, Enum.Font.GothamMedium, {
+local subtitle = label(header, "Animations Importer v28", 10, COLORS.muted, Enum.Font.GothamMedium, {
 	Position = UDim2.new(0, 42, 0, 21), Size = UDim2.new(1, -170, 0, 13),
 })
 local closeBtn = button(header, "X", Color3.fromRGB(190, 70, 80), UDim2.fromOffset(26, 26), nil, 12)
@@ -1919,6 +1920,9 @@ local inspBtn = button(body, "Animation Inspector  >", COLORS.field, UDim2.new(1
 inspBtn.LayoutOrder = nextOrder()
 new("UIStroke", { Color = COLORS.accentA, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, inspBtn)
 table.insert(accentRefreshers, function() inspBtn:FindFirstChildOfClass("UIStroke").Color = COLORS.accentA end)
+
+local storeBtn = button(body, "Community Store  >", COLORS.field, UDim2.new(1, 0, 0, 34), nil, 12)
+storeBtn.LayoutOrder = nextOrder()
 
 local statusLabel = label(body, "Ready. Paste an ID and press Import, then use the game's timeline to preview it.", 12, COLORS.muted, Enum.Font.Gotham, {
 	Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, LayoutOrder = nextOrder(),
@@ -2241,6 +2245,8 @@ do
 	text("1. Open the animation editor and pick your rig (R15 or R6).\n2. Paste an animation ID or a catalog emote ID.\n3. Press Import animation.\n4. Preview it with the game's own timeline.\n5. Press the game's Finish button and name it. Use Load to open it again later.")
 	title("ANIMATION INSPECTOR")
 	text("Find animation IDs without leaving the game. Main screen > Animation Inspector.\nPlaying: what your character is playing right now (play an emote and it shows up).\nCharacter: animations stored in your character (walk, idle, jump...).\nGame: animations found in the place. Press Refresh to scan again.\nLibrary: your saved exports/recordings (CurlyAnim_*.json) and favorites. Rename, delete, favorite or import them in one tap.\nTap a row to preview it. Drag the preview to rotate, use - and + to zoom.\nImport: brings it into the editor right away. Use ID: only fills the ID box, so you can change settings first.\nTest on me: plays it on your character; press again to stop. Speed only affects the preview and the test.")
+	title("COMMUNITY STORE")
+	text("Main screen > Community Store. Type in the search box to find animations by name or author.\nTap one to preview it, then Import or Use ID. Shared recordings are saved to your Library when you import them.\nPublish: press + Publish animation, write a name, your author name and the ID. To share a recording, use the small number that Record character gave you: its keyframes are uploaded too.\nTip: select an animation in Library first and the form fills itself in.\nRefresh reloads the list. Only publish animations that are yours or that you may share. Published entries can't be edited or deleted from here.")
 	title("WHERE TO USE IT")
 	text("Emote or dance: any animation, Loop On or Off.\nWalk or idle: keep Loop On. The game saves it as a Loop, which is what walk and idle need.\nOne-shot action (wave, punch): turn Loop Off, so it saves as a Single.")
 	title("ID BOX")
@@ -2296,7 +2302,7 @@ resizeCard()
 goPage = function(p)
 	page = p
 	pageBtn.Text = (p == "main") and "Settings" or "Back"
-	subtitle.Text = (p == "main" and "Animations Importer v27") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
+	subtitle.Text = (p == "main" and "Animations Importer v28") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
 	resizeCard()
 end
 track(pageBtn.MouseButton1Click:Connect(function()
@@ -2560,6 +2566,9 @@ local function buildInspector()
 	local previewFileSrcRig = nil
 	local previewFileDur = 0
 	local previewFileTime = 0
+	local STORE_URL = "https://anim-store-default-rtdb.firebaseio.com"
+	local shop, shopState = {}, "idle"
+	local downloaded, lastPublish = {}, -100
 
 	local function character() return lp and lp.Character end
 	local function animatorOf(ch)
@@ -2571,10 +2580,13 @@ local function buildInspector()
 	local left = new("Frame", { Position = UDim2.new(0, 10, 0, 4), Size = UDim2.new(0.55, -15, 1, -14), BackgroundTransparency = 1 }, ibody)
 	local right = new("Frame", { Position = UDim2.new(0.55, 5, 0, 4), Size = UDim2.new(0.45, -15, 1, -14), BackgroundTransparency = 1 }, ibody)
 
-	local tabs, tabButtons = { "Playing", "Character", "Game", "Library" }, {}
+	local tabs, tabButtons = { "Playing", "Character", "Game", "Library", "Store" }, {}
 	for i, name in ipairs(tabs) do
-		local b = button(left, name, COLORS.field, UDim2.new(0.25, -3, 0, 28), nil, 9)
-		b.Position = UDim2.new((i - 1) * 0.25, (i - 1) * 1, 0, 0)
+		local b = button(left, name, COLORS.field, UDim2.new(0.2, -3, 0, 28), nil, 9)
+		b.Position = UDim2.new((i - 1) * 0.2, (i - 1) * 0.75, 0, 0)
+		b.TextScaled = true
+		new("UITextSizeConstraint", { MaxTextSize = 10, MinTextSize = 6 }, b)
+		pad(b, 2, 4)
 		tabButtons[name] = b
 	end
 
@@ -2644,6 +2656,36 @@ local function buildInspector()
 	local importNow, useId = pair(-88, "Import", "Use ID", COLORS.accentA)
 	local testBtn, speedBtn = pair(-58, "Test on me", "Speed 1x")
 	local copyNum, copyFull = pair(-28, "Copy ID", "Copy rbxasset")
+
+	local publishBtn = button(left, "+ Publish animation", COLORS.accentA, UDim2.new(1, 0, 0, 28), nil, 10)
+	publishBtn.Position = UDim2.new(0, 0, 1, -28)
+	publishBtn.Visible = false
+
+	-- Publish form (replaces both columns while open)
+	local form = new("Frame", { Position = UDim2.new(0, 12, 0, 4), Size = UDim2.new(1, -24, 1, -14), BackgroundTransparency = 1, Visible = false }, ibody)
+	local function formBox(y, hint)
+		local t = new("TextBox", {
+			Position = UDim2.new(0, 0, 0, y), Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = COLORS.field, BorderSizePixel = 0,
+			Text = "", PlaceholderText = hint, PlaceholderColor3 = COLORS.muted, TextColor3 = COLORS.text,
+			Font = Enum.Font.GothamMedium, TextSize = 12, ClearTextOnFocus = false,
+		}, form)
+		round(t, 8)
+		return t
+	end
+	label(form, "PUBLISH TO THE STORE", 11, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(1, 0, 0, 16) })
+	local pubName = formBox(22, "Animation name (max 40)")
+	local pubAuthor = formBox(62, "Your name (max 30)")
+	local pubId = formBox(102, "Animation ID or recording number")
+	local sendBtn = button(form, "Publish", COLORS.accentA, UDim2.new(0.5, -4, 0, 32), nil, 12)
+	sendBtn.Position = UDim2.new(0, 0, 0, 144)
+	local cancelBtn = button(form, "Back", COLORS.field, UDim2.new(0.5, -4, 0, 32), nil, 12)
+	cancelBtn.Position = UDim2.new(0.5, 4, 0, 144)
+	local formMsg = label(form, "", 11, COLORS.muted, Enum.Font.Gotham, {
+		Position = UDim2.new(0, 0, 0, 184), Size = UDim2.new(1, 0, 0, 48), TextWrapped = true,
+	})
+	local function showForm(on)
+		form.Visible, left.Visible, right.Visible = on, not on, not on
+	end
 
 	-- ---------- Preview (forced to your avatar skin, auto R15/R6) ----------
 	local rigBadge = button(view, "Auto · R15", COLORS.field, UDim2.fromOffset(74, 22), nil, 9)
@@ -2926,10 +2968,173 @@ local function buildInspector()
 		return tr
 	end
 
+	-- ---------- Store (Firebase REST) ----------
+	local httpRequest = (syn and syn.request) or http_request or request or (http and http.request)
+
+	local function storeGet(path)
+		local ok, raw = withTimeout(15, function() return game:HttpGet(STORE_URL .. path .. ".json") end)
+		if not ok then return false, tostring(raw) end
+		local decoded, value = pcall(function() return HttpService:JSONDecode(raw) end)
+		if not decoded then return false, "bad response" end
+		if type(value) == "table" and value.error then return false, tostring(value.error) end
+		return true, value   -- value is nil when the node is empty
+	end
+
+	local function fetchShop(done)
+		if shopState == "loading" then return end
+		shopState = "loading"
+		task.spawn(function()
+			local ok, value = storeGet("/animations")
+			if ok then
+				local out = {}
+				for key, v in pairs(type(value) == "table" and value or {}) do
+					if type(v) == "table" and type(v.name) == "string" and type(v.animId) == "string" then
+						local author = tostring(v.author)
+						out[#out + 1] = {
+							key = key, name = v.name, id = longestDigits(v.animId), store = true,
+							hasData = v.hasData == true,
+							extra = "by " .. author .. (v.hasData == true and " · Recording" or ""),
+						}
+					end
+				end
+				table.sort(out, function(a, b) return a.name:lower() < b.name:lower() end)
+				shop, shopState = out, "ready"
+			else
+				shopState = "error"
+				log("Store: " .. value, "warn")
+			end
+			done()
+		end)
+	end
+
+	-- Keyframes of a recording, reduced so they fit the database limit
+	local function packRecording(samples, meta)
+		samples = reduceSamples(samples, 120, nil)
+		local data = {
+			v = 1, sourceRig = meta and meta.sourceRig, loop = meta and meta.Loop == true,
+			priority = meta and meta.Priority and meta.Priority.Name, samples = {},
+		}
+		for i, sm in ipairs(samples) do
+			local d = {}
+			for part, cf in pairs(sm.data) do
+				local c = { cf:GetComponents() }
+				for k = 1, #c do c[k] = math.floor(c[k] * 1000 + 0.5) / 1000 end
+				d[part] = c
+			end
+			data.samples[i] = { t = math.floor(sm.time * 1000 + 0.5) / 1000, d = d }
+		end
+		return HttpService:JSONEncode(data)
+	end
+
+	-- Downloaded keyframes come from strangers: keep only body parts and valid numbers
+	local function unpackRecording(text)
+		local ok, samples, meta = pcall(function()
+			local data = HttpService:JSONDecode(text)
+			local out, last = {}, 0
+			for i = 1, math.min(#data.samples, 400) do
+				local sm, d = data.samples[i], {}
+				local t = tonumber(sm.t)
+				assert(t and t >= last and t <= 120, "bad time")
+				last = t
+				for part, c in pairs(sm.d) do
+					if (R15_NAMES[part] or R6_NAMES[part]) and #c == 12 then d[part] = CFrame.new(table.unpack(c)) end
+				end
+				out[i] = { time = t, data = d }
+			end
+			local m = { Loop = data.loop == true }
+			if data.sourceRig == "R15" or data.sourceRig == "R6" then m.sourceRig = data.sourceRig end
+			if type(data.priority) == "string" then
+				pcall(function() m.Priority = Enum.AnimationPriority[data.priority] end)
+			end
+			return out, m
+		end)
+		if ok and samples and #samples > 0 then return samples, meta end
+		return nil
+	end
+
+	local function fetchRecording(item)
+		if item.samples then return true end
+		local ok, text = storeGet("/data/" .. item.key)
+		if not ok or type(text) ~= "string" then return false end
+		item.samples, item.meta = unpackRecording(text)
+		return item.samples ~= nil
+	end
+
+	-- Saves a shared recording into the Library and returns its local number
+	local function keepRecording(item)
+		if downloaded[item.key] then return downloaded[item.key] end
+		if not fetchRecording(item) then return nil end
+		local n = 1
+		while isfile and isfile(libFile(n)) do n += 1 end
+		if not saveToLibrary(tostring(n), item.samples, item.meta) then return nil end
+		downloaded[item.key] = tostring(n)
+		v27.setName(n, item.name)
+		return downloaded[item.key]
+	end
+
+	local function publish()
+		local name = pubName.Text:match("^%s*(.-)%s*$")
+		local author = pubAuthor.Text:match("^%s*(.-)%s*$")
+		local digits = longestDigits(pubId.Text)
+		if author == "" then author = "Anon" end
+		if name == "" or #name > 40 then return false, "Write a name (max 40 characters)." end
+		if #author > 30 then return false, "Author name is too long (max 30)." end
+		if digits == "" or #digits > 20 then return false, "Write a valid ID." end
+		if not httpRequest then return false, "This executor can't send requests, so it can't publish." end
+		if os.clock() - lastPublish < 30 then return false, "Wait a few seconds before publishing again." end
+
+		-- Short numbers are local recordings: their keyframes must travel with the entry
+		local packed
+		if #digits < 6 then
+			local samples, meta = loadFromLibrary(digits)
+			if not samples then return false, "There is no recording with that number." end
+			packed = packRecording(samples, meta)
+			if #packed > 200000 then return false, "Recording too big. Record a shorter one." end
+		end
+
+		local key = HttpService:GenerateGUID(false)
+		local payload = {
+			["animations/" .. key] = { name = name, author = author, animId = digits, hasData = packed ~= nil },
+		}
+		if packed then payload["data/" .. key] = packed end
+		local ok, res = withTimeout(20, function()
+			return httpRequest({
+				Url = STORE_URL .. "/.json", Method = "PATCH",
+				Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode(payload),
+			})
+		end)
+		if not ok or type(res) ~= "table" then return false, "No response from the database." end
+		if res.StatusCode ~= 200 then
+			log("Store: " .. tostring(res.StatusCode) .. " " .. tostring(res.Body), "warn")
+			return false, "The database rejected it (" .. tostring(res.StatusCode) .. "). Check the rules."
+		end
+		lastPublish = os.clock()
+		return true, "Published!"
+	end
+
 	local function select(name, rawId, itemObj)
 		selectSeq += 1
 		local mySeq = selectSeq
 		stopTest()
+
+		-- Shared recording from the Store: download and preview the keyframes directly
+		if itemObj and itemObj.store and itemObj.hasData then
+			selectedId = ""
+			selectedItem = itemObj
+			nameLbl.Text = name
+			idLbl.Text = "Downloading recording..."
+			refreshLibBar()
+			task.spawn(function()
+				local ok = fetchRecording(itemObj)
+				if mySeq ~= selectSeq then return end
+				if not ok then idLbl.Text = "Download failed"; return end
+				local rig = itemObj.meta.sourceRig
+				idLbl.Text = "Recording" .. (rig and (" · " .. rig) or "") .. " · " .. itemObj.extra
+				local target = (previewRigMode ~= "AUTO") and previewRigMode or rig or detectTargetRig()
+				if buildPreview(target) and mySeq == selectSeq then playPreviewSamples(itemObj.samples, rig) end
+			end)
+			return
+		end
 
 		-- Handle in-game KeyframeSequence entries found by global scan
 		if itemObj and itemObj.kfs then
@@ -3375,7 +3580,7 @@ local function buildInspector()
 	render = function()
 		for _, r in ipairs(rows) do r:Destroy() end
 		rows = {}
-		local items = (tab == "Playing" and playing()) or (tab == "Character" and mine) or (tab == "Library" and libItems) or found
+		local items = (tab == "Playing" and playing()) or (tab == "Character" and mine) or (tab == "Library" and libItems) or (tab == "Store" and shop) or found
 		local q, shown = search.Text:lower(), 0
 		for _, item in ipairs(items) do
 			local hay = (item.name .. " " .. item.id .. " " .. (item.extra or "")):lower()
@@ -3391,7 +3596,7 @@ local function buildInspector()
 				label(row, titlePrefix .. item.name, 11, COLORS.text, Enum.Font.GothamBold, {
 					Position = UDim2.new(0, 8, 0, 4), Size = UDim2.new(1, -16, 0, 15), TextTruncate = Enum.TextTruncate.AtEnd,
 				})
-				local idText = (item.id ~= "" and item.id) or "Local KFS"
+				local idText = (item.store and item.hasData and "Shared") or (item.id ~= "" and item.id) or "Local KFS"
 				label(row, idText .. (item.extra and item.extra ~= "" and ("  |  " .. item.extra) or ""), 9, COLORS.muted, Enum.Font.Code, {
 					Position = UDim2.new(0, 8, 0, 21), Size = UDim2.new(1, -16, 0, 12), TextTruncate = Enum.TextTruncate.AtEnd,
 				})
@@ -3415,6 +3620,8 @@ local function buildInspector()
 		if shown == 0 then
 			local msg = (tab == "Library") and "No saved files or favorites yet. Export, Record or star an ID."
 				or (tab == "Game" and scanningGame) and "Scanning game animations..."
+				or (tab == "Store" and shopState == "loading" and "Loading store...")
+				or (tab == "Store" and shopState == "error" and "Couldn't reach the store. Press Refresh.")
 				or "Nothing here. Try Refresh or another tab."
 			local empty = label(listFrame, msg, 10, COLORS.muted, Enum.Font.Gotham, {
 				Size = UDim2.new(1, -4, 0, 34), TextWrapped = true,
@@ -3429,14 +3636,22 @@ local function buildInspector()
 			b.TextColor3 = (name == tab) and Color3.new(1, 1, 1) or COLORS.muted
 		end
 		importNow.BackgroundColor3 = COLORS.accentA
+		publishBtn.BackgroundColor3, sendBtn.BackgroundColor3 = COLORS.accentA, COLORS.accentA
 	end
 	table.insert(accentRefreshers, paintTabs)
+
+	local function reloadShop()
+		fetchShop(function() if tab == "Store" and ibody.Parent then render() end end)
+	end
 
 	local function setTab(name)
 		tab = name
 		local isLib = (name == "Library")
 		libBar.Visible = isLib
-		listFrame.Size = isLib and UDim2.new(1, 0, 1, -130) or UDim2.new(1, 0, 1, -68)
+		publishBtn.Visible = name == "Store"
+		listFrame.Size = isLib and UDim2.new(1, 0, 1, -130)
+			or (name == "Store" and UDim2.new(1, 0, 1, -100)) or UDim2.new(1, 0, 1, -68)
+		if name == "Store" and (shopState == "idle" or shopState == "error") then reloadShop() end
 		if name == "Character" and not scannedMine then scanMine() end
 		if name == "Game" and not scannedGame then scanGame() end
 		if name == "Library" then scanLib(); refreshLibBar() end
@@ -3459,7 +3674,10 @@ local function buildInspector()
 		if target ~= "R15" and target ~= "R6" then target = "R15" end
 		updateRigBadge(target)
 		task.spawn(function()
-			if buildPreview(target) and selectedId ~= "" then
+			local built = buildPreview(target)
+			if built and selectedItem and selectedItem.samples then
+				playPreviewSamples(selectedItem.samples, selectedItem.meta.sourceRig)
+			elseif built and selectedId ~= "" then
 				local digits = longestDigits(selectedId)
 				if selectedItem and selectedItem.saved then
 					local samples, meta = loadFromLibrary(digits)
@@ -3482,12 +3700,17 @@ local function buildInspector()
 			scanMine()
 		elseif tab == "Library" then
 			scanLib()
+		elseif tab == "Store" then
+			reloadShop()
 		else
 			scanMine(); scanLib()
 		end
 		render()
 		task.spawn(function()
-			if buildPreview(currentPreviewRig or detectTargetRig(), true) and selectedId ~= "" then
+			local built = buildPreview(currentPreviewRig or detectTargetRig(), true)
+			if built and selectedItem and selectedItem.samples then
+				playPreviewSamples(selectedItem.samples, selectedItem.meta.sourceRig)
+			elseif built and selectedId ~= "" then
 				local digits = longestDigits(selectedId)
 				if selectedItem and selectedItem.saved then
 					local samples, meta = loadFromLibrary(digits)
@@ -3553,10 +3776,22 @@ local function buildInspector()
 
 	local function sendToImporter(run)
 		if selectedItem and selectedItem.kfs then nameLbl.Text = "KFS is local — preview only"; return end
-		if selectedId == "" then nameLbl.Text = "Select an animation first"; return end
+		local item = selectedItem
+		local shared = item and item.store and item.hasData
+		if selectedId == "" and not shared then nameLbl.Text = "Select an animation first"; return end
 		if busy then nameLbl.Text = "Importer is busy, wait"; return end
 		stopTest()
-		idBox.Text = longestDigits(selectedId)
+		local digits = longestDigits(selectedId)
+		if shared then
+			nameLbl.Text = "Downloading..."
+			digits = keepRecording(item)
+			if not digits then nameLbl.Text = "Download failed (can this executor save files?)"; return end
+			nameLbl.Text = item.name
+			if busy then return end
+		elseif item and item.store then
+			v27.setName(digits, item.name)
+		end
+		idBox.Text = digits
 		goPage("main")
 		if run then
 			runBusy(doImport)
@@ -3593,6 +3828,32 @@ local function buildInspector()
 	end
 	track(copyNum.MouseButton1Click:Connect(function() copy(copyNum, longestDigits(selectedId)) end))
 	track(copyFull.MouseButton1Click:Connect(function() copy(copyFull, selectedId) end))
+
+	-- Store events
+	local sending = false
+	track(publishBtn.MouseButton1Click:Connect(function()
+		local digits = longestDigits(selectedId ~= "" and selectedId or idBox.Text)
+		pubId.Text = digits
+		if selectedId ~= "" and selectedItem and not selectedItem.store then pubName.Text = v27.displayName(digits, selectedItem.name) end
+		formMsg.Text = "Only publish animations that are yours or that you may share."
+		formMsg.TextColor3 = COLORS.muted
+		showForm(true)
+	end))
+	track(cancelBtn.MouseButton1Click:Connect(function() showForm(false) end))
+	track(sendBtn.MouseButton1Click:Connect(function()
+		if sending then return end
+		sending = true
+		formMsg.Text, formMsg.TextColor3 = "Publishing...", COLORS.muted
+		local ran, ok, msg = pcall(publish)
+		sending = false
+		if not ran then log("Store: " .. tostring(ok), "error"); ok, msg = false, "Something went wrong." end
+		formMsg.Text, formMsg.TextColor3 = msg, ok and COLORS.ok or COLORS.err
+		if ok then
+			pubName.Text = ""
+			shopState = "idle"
+			reloadShop()
+		end
+	end))
 
 	-- Rotate / zoom
 	local function zoom(d)
@@ -3652,18 +3913,21 @@ local function buildInspector()
 		end))
 	end
 
-	track(inspBtn.MouseButton1Click:Connect(function()
+	local function open(name)
 		goPage("inspector")
-		setTab(tab)
+		showForm(false)
+		setTab(name)
 		if not model then
 			task.spawn(function() buildPreview(detectTargetRig()) end)
 		end
-	end))
+	end
+	track(inspBtn.MouseButton1Click:Connect(function() open(tab == "Store" and "Playing" or tab) end))
+	track(storeBtn.MouseButton1Click:Connect(function() open("Store") end))
 	paintTabs()
 end
 buildInspector()
 
-log("Curly's Game Creator Animations Importer v27 ready.", "ok")
+log("Curly's Game Creator Animations Importer v28 ready.", "ok")
 if v27.profileLoaded then
 	log("Loaded saved game profile for PlaceId " .. v27.placeKey .. ".", "ok")
 end
