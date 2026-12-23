@@ -1,15 +1,17 @@
 --[[
-    Curly's Game Creator - Animations Importer v25 (+ Animation Inspector)
+    Curly's Game Creator - Animations Importer v27 (+ Animation Inspector)
     Imports any Roblox animation ID (or catalog emote) into the "Custom Animation Creator" editor.
 
     How it works
       1. Reads the animation (AnimationClipProvider -> KeyframeSequenceProvider -> asset contents -> live sampling).
-      2. Keeps only body bones (facial animation and camera tracks are ignored), converts between
-         R15 <-> R6 if needed (with joint-axis correction) and resamples to the chosen frame rate.
+      2. Keeps only body bones (facial animation and camera tracks are ignored), respects Pose.Weight
+         with sparse-keyframe interpolation, converts between R15 <-> R6 if needed (with joint-axis
+         correction and optional weighted limb blending), applies speed/trim/loop/intensity shaping
+         plus height (Y) and yaw rotation offsets.
       3. Writes editor poses (DefaultPose * transform) into Workspace.Sequence, so the game's own
          timeline, Finish and Load work as usual.
-      4. Animation Inspector: lists playing / character / game animations, previews them on a clone
-         of your character and sends the chosen ID straight to the importer.
+      4. Tracks recent IDs, favorites, per-game (PlaceId) profiles and detects editor rig changes.
+      5. Animation Inspector: Playing / Character / Game / Library tabs with 3D preview and management.
 ]]
 
 local KSP = game:GetService("KeyframeSequenceProvider")
@@ -74,7 +76,8 @@ local DEFAULTS = {
 	refreshTimeline = true,
 	rig = "AUTO", sourceRig = "AUTO",
 	loopMode = "ON", priority = "AUTO",
-	maxKeyframes = 0, optimize = false, fixAxes = true, mirror = false,
+	maxKeyframes = 0, optimize = false, fixAxes = true, blendR6Limbs = true, mirror = false,
+	offsetY = 0, yawOffset = 0,
 	accent = "Indigo", scale = 1,
 }
 local settings = {}
@@ -95,6 +98,190 @@ local function saveSettings()
 	pcall(function()
 		if writefile then writefile(SETTINGS_FILE, HttpService:JSONEncode(settings)) end
 	end)
+end
+
+-- ============================================================
+--  v27 state: recent IDs, favorites, per-game profiles, library names
+-- ============================================================
+local v27 = {
+	file = "CurlyAnimImporter_data.json",
+	placeKey = tostring(game.PlaceId),
+	profileKeys = {
+		"rig", "speed", "intensity", "loopMode", "priority", "fixAxes",
+		"blendR6Limbs", "mirror", "optimize", "maxKeyframes", "offsetY",
+		"yawOffset", "sourceRig",
+	},
+	data = { v = 1, recent = {}, favorites = {}, profiles = {}, libNames = {} },
+	onChange = {},
+}
+do
+	function v27.load()
+		pcall(function()
+			if isfile and isfile(v27.file) then
+				local saved = HttpService:JSONDecode(readfile(v27.file))
+				if type(saved) == "table" then
+					if type(saved.recent) == "table" then v27.data.recent = saved.recent end
+					if type(saved.favorites) == "table" then v27.data.favorites = saved.favorites end
+					if type(saved.profiles) == "table" then v27.data.profiles = saved.profiles end
+					if type(saved.libNames) == "table" then v27.data.libNames = saved.libNames end
+				end
+			end
+		end)
+	end
+	function v27.save()
+		pcall(function()
+			if writefile then writefile(v27.file, HttpService:JSONEncode(v27.data)) end
+		end)
+	end
+	function v27.notify()
+		for _, fn in ipairs(v27.onChange) do pcall(fn) end
+	end
+	function v27.displayName(id, fallback)
+		local s = tostring(id)
+		if v27.data.libNames[s] and v27.data.libNames[s] ~= "" then return v27.data.libNames[s] end
+		for _, f in ipairs(v27.data.favorites) do
+			if f.id == s and f.name and f.name ~= "" then return f.name end
+		end
+		return fallback or ("Anim " .. s)
+	end
+	function v27.setName(id, name)
+		local s = tostring(id)
+		name = tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		if name == "" then v27.data.libNames[s] = nil else v27.data.libNames[s] = name:sub(1, 60) end
+		for _, f in ipairs(v27.data.favorites) do
+			if f.id == s then f.name = v27.data.libNames[s] or ("Anim " .. s) end
+		end
+		for _, r in ipairs(v27.data.recent) do
+			if r.id == s then r.name = v27.data.libNames[s] or r.name end
+		end
+		v27.save(); v27.notify()
+	end
+	function v27.addRecent(id, name, rig)
+		local s = tostring(id)
+		if s == "" then return end
+		local oldName, oldRig
+		local list = v27.data.recent
+		for i = #list, 1, -1 do
+			if list[i].id == s then
+				oldName = oldName or list[i].name
+				oldRig = oldRig or list[i].rig
+				table.remove(list, i)
+			end
+		end
+		local labelName = (name and name ~= "" and name) or v27.data.libNames[s] or oldName or ("Anim " .. s)
+		table.insert(list, 1, { id = s, name = labelName, rig = rig or oldRig or "?", ts = os.time() })
+		while #list > 20 do table.remove(list) end
+		v27.save(); v27.notify()
+	end
+	function v27.clearRecent()
+		v27.data.recent = {}
+		v27.save(); v27.notify()
+	end
+	function v27.isFavorite(id)
+		local s = tostring(id)
+		for _, f in ipairs(v27.data.favorites) do
+			if f.id == s then return true end
+		end
+		return false
+	end
+	function v27.toggleFavorite(id, name, rig)
+		local s = tostring(id)
+		if s == "" then return false end
+		local list = v27.data.favorites
+		for i = #list, 1, -1 do
+			if list[i].id == s then
+				table.remove(list, i)
+				v27.save(); v27.notify()
+				return false
+			end
+		end
+		local labelName = (name and name ~= "" and name) or v27.displayName(s)
+		table.insert(list, 1, { id = s, name = labelName, rig = rig or "?" })
+		v27.save(); v27.notify()
+		return true
+	end
+	function v27.hasProfile()
+		return type(v27.data.profiles[v27.placeKey]) == "table"
+	end
+	function v27.applyProfile()
+		local p = v27.data.profiles[v27.placeKey]
+		if type(p) ~= "table" then return false end
+		for _, k in ipairs(v27.profileKeys) do
+			if p[k] ~= nil and type(p[k]) == type(DEFAULTS[k]) then settings[k] = p[k] end
+		end
+		return true
+	end
+	function v27.saveProfile()
+		local p = {}
+		for _, k in ipairs(v27.profileKeys) do p[k] = settings[k] end
+		v27.data.profiles[v27.placeKey] = p
+		v27.save(); v27.notify()
+	end
+	function v27.clearProfile()
+		v27.data.profiles[v27.placeKey] = nil
+		v27.save(); v27.notify()
+	end
+	function v27.scanSavedFiles()
+		local out, seen = {}, {}
+		if listfiles then
+			local ok, files = pcall(listfiles, "")
+			if ok and type(files) == "table" then
+				for _, path in ipairs(files) do
+					local id = tostring(path):match("CurlyAnim_([^/\\]+)%.json$")
+					if id and id ~= "" and not seen[id] then
+						seen[id] = true
+						local rig, dur, count, loop = "?", 0, 0, false
+						pcall(function()
+							if readfile then
+								local data = HttpService:JSONDecode(readfile(path))
+								if type(data) == "table" then
+									rig = data.sourceRig or "?"
+									loop = data.loop and true or false
+									if type(data.samples) == "table" then
+										count = #data.samples
+										if count > 0 then dur = tonumber(data.samples[count].t) or 0 end
+									end
+								end
+							end
+						end)
+						out[#out + 1] = {
+							id = id,
+							name = v27.displayName(id),
+							rig = rig,
+							dur = dur,
+							count = count,
+							loop = loop,
+							saved = true,
+							fav = v27.isFavorite(id),
+							path = path,
+						}
+					end
+				end
+			end
+		end
+		for _, f in ipairs(v27.data.favorites) do
+			if not seen[f.id] then
+				seen[f.id] = true
+				out[#out + 1] = {
+					id = f.id,
+					name = v27.displayName(f.id, f.name),
+					rig = f.rig or "?",
+					dur = 0,
+					count = 0,
+					loop = false,
+					saved = (isfile and isfile("CurlyAnim_" .. f.id .. ".json")) and true or false,
+					fav = true,
+				}
+			end
+		end
+		table.sort(out, function(a, b)
+			if a.fav ~= b.fav then return a.fav end
+			return a.name:lower() < b.name:lower()
+		end)
+		return out
+	end
+	v27.load()
+	v27.profileLoaded = v27.applyProfile()
 end
 
 -- ============================================================
@@ -300,6 +487,41 @@ end
 -- ============================================================
 --  Reading animations -> samples { time, data = { partName = Transform } }
 -- ============================================================
+-- Fills missing bone entries in sparse KeyframeSequences by linearly interpolating between
+-- surrounding weighted keyframes and holding edge poses, preventing snaps back to rest.
+local function fillMissingBones(samples, names)
+	local nSamples = #samples
+	if nSamples < 2 then return end
+	for bone in pairs(names) do
+		local keys = {}
+		for i = 1, nSamples do
+			if samples[i].data[bone] ~= nil then keys[#keys + 1] = i end
+		end
+		if #keys > 0 and #keys < nSamples then
+			local firstIdx = keys[1]
+			local firstCF = samples[firstIdx].data[bone]
+			for i = 1, firstIdx - 1 do
+				samples[i].data[bone] = firstCF
+			end
+			for k = 1, #keys - 1 do
+				local ia, ib = keys[k], keys[k + 1]
+				local ta, tb = samples[ia].time, samples[ib].time
+				local ca, cb = samples[ia].data[bone], samples[ib].data[bone]
+				local span = tb - ta
+				for i = ia + 1, ib - 1 do
+					local alpha = (span > 0) and (samples[i].time - ta) / span or 0
+					samples[i].data[bone] = ca:Lerp(cb, alpha)
+				end
+			end
+			local lastIdx = keys[#keys]
+			local lastCF = samples[lastIdx].data[bone]
+			for i = lastIdx + 1, nSamples do
+				samples[i].data[bone] = lastCF
+			end
+		end
+	end
+end
+
 local function extractFromSequence(seq)
 	local kfs = {}
 	for _, ch in ipairs(seq:GetChildren()) do
@@ -308,21 +530,33 @@ local function extractFromSequence(seq)
 	table.sort(kfs, function(a, b) return a.Time < b.Time end)
 
 	local names, samples = {}, {}
+	local allNames, allSamples = {}, {}
 	for _, kf in ipairs(kfs) do
-		local data = {}
+		local data, allData = {}, {}
 		-- Poses are nested (HumanoidRootPart > LowerTorso > ...), so read all descendants.
 		-- Only body bones are kept: facial animation and camera tracks are ignored.
 		for _, p in ipairs(kf:GetDescendants()) do
 			if p:IsA("Pose") then
 				local n = partName(p.Name)
 				if n then
-					data[n] = p.CFrame
-					names[n] = true
+					allData[n] = p.CFrame
+					allNames[n] = true
+					if p.Weight > 0 then
+						data[n] = p.CFrame
+						names[n] = true
+					end
 				end
 			end
 		end
 		table.insert(samples, { time = kf.Time, data = data })
+		table.insert(allSamples, { time = kf.Time, data = allData })
 	end
+	-- Fallback if a clip stored every pose with Weight = 0.
+	if next(names) == nil and next(allNames) ~= nil then
+		names, samples = allNames, allSamples
+		log("All poses had Weight = 0; using unweighted poses as fallback", "warn")
+	end
+	fillMissingBones(samples, names)
 	local r15, r6 = countRigNames(names)
 	local src = nil
 	if r15 > 0 and r15 >= r6 then src = "R15" elseif r6 > 0 then src = "R6" end
@@ -453,8 +687,9 @@ local function sampleLive(id)
 		local rig = createFreshRig(rigType)
 		if rig then
 			RunService.Heartbeat:Wait()
-			local s = realTimeSample(rig, id)
+			local ok, s = pcall(realTimeSample, rig, id)
 			rig:Destroy()
+			if not ok then error(s, 0) end
 			if s then
 				log("Recorded " .. #s .. " frames on " .. label, "ok")
 				return s, { Loop = false, sourceRig = label }
@@ -537,31 +772,39 @@ local function fetchSamples(id)
 	end
 	log("Asset contains " .. #seqs .. " KeyframeSequence(s) and " .. #ids .. " Animation id(s)", "info")
 
-	-- Inner Animation ids first: those are the real animations. Embedded sequences are often previews.
-	for _, innerId in ipairs(ids) do
-		log("Trying inner animation " .. innerId, "info")
-		s, meta = consider(fromProviders(innerId))
-		if s then destroyObjs(); return s, meta end
-	end
-	for _, seq in ipairs(seqs) do
-		local s2, meta2 = extractFromSequence(seq)
-		if #s2 > 0 then
-			s, meta = consider(s2, meta2)
-			if s then destroyObjs(); log("Loaded " .. #s .. " keyframes from the asset", "ok"); return s, meta end
+	local okAsset, resS, resMeta = pcall(function()
+		-- Inner Animation ids first: those are the real animations. Embedded sequences are often previews.
+		for _, innerId in ipairs(ids) do
+			checkCancel()
+			log("Trying inner animation " .. innerId, "info")
+			local s1, m1 = consider(fromProviders(innerId))
+			if s1 then return s1, m1 end
 		end
-	end
+		for _, seq in ipairs(seqs) do
+			checkCancel()
+			local s2, m2 = extractFromSequence(seq)
+			if #s2 > 0 then
+				local s3, m3 = consider(s2, m2)
+				if s3 then log("Loaded " .. #s3 .. " keyframes from the asset", "ok"); return s3, m3 end
+			end
+		end
 
-	-- Live recording as the last resort
-	setStatus("Recording the animation (a few seconds)...", "busy")
-	log("Falling back to recording the playback", "info")
-	local candidates = {}
-	for _, innerId in ipairs(ids) do table.insert(candidates, innerId) end
-	table.insert(candidates, id)
-	for _, cid in ipairs(candidates) do
-		local s4, meta4 = sampleLive(cid)
-		if s4 then destroyObjs(); return s4, meta4 end
-	end
+		-- Live recording as the last resort
+		setStatus("Recording the animation (a few seconds)...", "busy")
+		log("Falling back to recording the playback", "info")
+		local candidates = {}
+		for _, innerId in ipairs(ids) do table.insert(candidates, innerId) end
+		table.insert(candidates, id)
+		for _, cid in ipairs(candidates) do
+			checkCancel()
+			local s4, m4 = sampleLive(cid)
+			if s4 then return s4, m4 end
+		end
+		return nil, nil
+	end)
 	destroyObjs()
+	if not okAsset then error(resS, 0) end
+	if resS then return resS, resMeta end
 
 	if static then
 		log("No moving animation found; importing the static pose", "warn")
@@ -595,6 +838,15 @@ local function mirrorData(d)
 	return out
 end
 
+local function combineLimb(upper, lower, tip)
+	if not upper then return lower or tip end
+	if not settings.blendR6Limbs then return upper end
+	local id, out = CFrame.new(), upper
+	if lower then out = out * id:Lerp(lower.Rotation, 0.35) end
+	if tip then out = out * id:Lerp(tip.Rotation, 0.15) end
+	return out
+end
+
 local function mapR15ToR6(d)
 	local torso
 	if d.LowerTorso and d.UpperTorso then torso = d.LowerTorso * d.UpperTorso
@@ -602,10 +854,10 @@ local function mapR15ToR6(d)
 	return {
 		Head = d.Head,
 		Torso = torso,
-		["Left Arm"] = d.LeftUpperArm or d.LeftLowerArm or d.LeftHand,
-		["Right Arm"] = d.RightUpperArm or d.RightLowerArm or d.RightHand,
-		["Left Leg"] = d.LeftUpperLeg or d.LeftLowerLeg or d.LeftFoot,
-		["Right Leg"] = d.RightUpperLeg or d.RightLowerLeg or d.RightFoot,
+		["Left Arm"] = combineLimb(d.LeftUpperArm, d.LeftLowerArm, d.LeftHand),
+		["Right Arm"] = combineLimb(d.RightUpperArm, d.RightLowerArm, d.RightHand),
+		["Left Leg"] = combineLimb(d.LeftUpperLeg, d.LeftLowerLeg, d.LeftFoot),
+		["Right Leg"] = combineLimb(d.RightUpperLeg, d.RightLowerLeg, d.RightFoot),
 	}
 end
 
@@ -626,6 +878,11 @@ local function convertSample(data, src, target)
 	if settings.mirror then d = mirrorData(d) end
 	if src == "R15" and target == "R6" then d = mapR15ToR6(d)
 	elseif src == "R6" and target == "R15" then d = mapR6ToR15(d) end
+	if settings.offsetY ~= 0 or settings.yawOffset ~= 0 then
+		local root = (target == "R6") and "Torso" or "LowerTorso"
+		local adj = CFrame.new(0, settings.offsetY, 0) * CFrame.Angles(0, math.rad(settings.yawOffset), 0)
+		d[root] = adj * (d[root] or CFrame.new())
+	end
 	local out = {}
 	for name, cf in pairs(d) do out[name] = fromDelta(cf, name, target) end
 	return out
@@ -635,13 +892,11 @@ end
 -- edges of pauses) and drops the ones a straight interpolation already reproduces.
 local function frameError(a, b, s)
 	local alpha = (b.time > a.time) and (s.time - a.time) / (b.time - a.time) or 0
-	local worst = 0
+	local worst, id = 0, CFrame.new()
 	for name, cf in pairs(s.data) do
-		local x, y = a.data[name], b.data[name]
-		if x and y then
-			local d = poseDiff(x:Lerp(y, alpha), cf)
-			if d > worst then worst = d end
-		end
+		local x, y = a.data[name] or id, b.data[name] or id
+		local d = poseDiff(x:Lerp(y, alpha), cf)
+		if d > worst then worst = d end
 	end
 	return worst
 end
@@ -745,10 +1000,13 @@ local function shapeSamples(samples)
 			if W > 0 and sm.time > T - W then
 				local x = math.clamp((sm.time - (T - W)) / W, 0, 1)
 				local w = x * x * (3 - 2 * x)
-				local d = {}
+				local d, id = {}, CFrame.new()
 				for name, cf in pairs(sm.data) do
-					local f = first[name]
-					d[name] = f and cf:Lerp(f, w) or cf
+					local f = first[name] or id
+					d[name] = cf:Lerp(f, w)
+				end
+				for name, f in pairs(first) do
+					if d[name] == nil then d[name] = id:Lerp(f, w) end
 				end
 				out[i] = { time = sm.time, data = d }
 			else
@@ -787,7 +1045,12 @@ end
 local function writeRestKeyframe(seq)
 	local kf = Instance.new("Keyframe")
 	kf.Name = "Keyframe"; kf.Time = 0; kf.Parent = seq
-	for name, cf in pairs(getDefaultPoses()) do mkPose(kf, name, cf) end
+	local dp = getDefaultPoses()
+	if next(dp) == nil then
+		log("DefaultPoses is missing or empty; rest keyframe has no poses", "warn")
+		return
+	end
+	for name, cf in pairs(dp) do mkPose(kf, name, cf) end
 end
 
 -- Detach the sequence, refill it, then attach it again in one go
@@ -829,14 +1092,21 @@ local function writeSequence(samples, meta, targetType)
 		log("No editor rig found; writing poses without conversion", "warn")
 	end
 	local dp = getDefaultPoses()
+	if next(dp) == nil then
+		error("Workspace.DefaultPoses is missing or empty. Open the animation editor and select a rig first.", 0)
+	end
 
 	local src = (settings.sourceRig ~= "AUTO") and settings.sourceRig or (meta and meta.sourceRig)
 	if not src then
 		src = targetType
 		log("Couldn't tell if the animation is R15 or R6; writing it without conversion", "warn")
 	end
+	local extraTag = ""
+	if settings.mirror then extraTag ..= ", mirrored" end
+	if settings.offsetY ~= 0 then extraTag ..= string.format(", Y %+.2f", settings.offsetY) end
+	if settings.yawOffset ~= 0 then extraTag ..= string.format(", yaw %+.0f°", settings.yawOffset) end
 	log("Source rig " .. src .. " -> target " .. targetType
-		.. (settings.mirror and " (mirrored)" or ""), "info")
+		.. (extraTag ~= "" and (" (" .. extraTag:sub(3) .. ")") or ""), "info")
 
 	do
 		local before = #samples
@@ -855,6 +1125,10 @@ local function writeSequence(samples, meta, targetType)
 		local before = #samples
 		samples = reduceSamples(samples, settings.maxKeyframes, nil)
 		log("Keyframe limit (smart, keeps key moments): " .. before .. " -> " .. #samples, "info")
+	end
+
+	if #samples == 0 then
+		error("No keyframes to write.", 0)
 	end
 
 	local seq = WS:FindFirstChild("Sequence")
@@ -878,16 +1152,32 @@ local function writeSequence(samples, meta, targetType)
 	end)
 
 	-- Written in one go (no yielding)
-	local used, written = {}, 0
+	local used, written, firstKf, lastTime = {}, 0, nil, 0
+	local totalSamples = #samples
 	local ok, err = pcall(function()
-		for _, s in ipairs(samples) do
-			-- The game reads the keyframe NAME as its time, so names must be unique numbers
+		for i, s in ipairs(samples) do
+			-- The game reads the keyframe NAME as its time, so names must be unique numbers.
+			-- Always preserve the final keyframe so duration and seamless loops never get clipped.
 			local kname = string.format("%.3f", s.time)
-			if used[kname] then continue end
-			used[kname] = true
-			written += 1
+			local ktime = s.time
+			if used[kname] then
+				if i < totalSamples then continue end
+				if used[kname] == firstKf then
+					local bump = s.time + 0.001
+					while used[string.format("%.3f", bump)] do bump += 0.001 end
+					ktime = bump
+					kname = string.format("%.3f", bump)
+				else
+					used[kname]:Destroy()
+					written -= 1
+				end
+			end
 			local kf = Instance.new("Keyframe")
-			kf.Name = kname; kf.Time = s.time; kf.Parent = seq
+			kf.Name = kname; kf.Time = ktime; kf.Parent = seq
+			used[kname] = kf
+			if not firstKf then firstKf = kf end
+			written += 1
+			lastTime = ktime
 
 			local converted = convertSample(s.data, src, targetType)
 			for boneName, rest in pairs(dp) do
@@ -921,12 +1211,9 @@ local function writeSequence(samples, meta, targetType)
 	end
 	if seq.Parent ~= WS then seq.Parent = WS end
 
-	return written, samples[#samples].time, src
+	return written, lastTime, src
 end
 
--- ============================================================
---  UI
--- ============================================================
 -- ============================================================
 --  Saved-animation library (files in the executor's workspace folder)
 -- ============================================================
@@ -976,12 +1263,13 @@ local function loadFromLibrary(id)
 end
 
 -- Dry run of what the game's Finish button needs, so problems show up here instead of a dead menu
-local function verifyEditor()
+local function verifyEditor(targetType)
 	local problems = {}
 	local seq = WS:FindFirstChild("Sequence")
 	if not seq then return { "Workspace.Sequence is missing" } end
-	local rig = WS:FindFirstChild("R15") or WS:FindFirstChild("R6")
+	local rig = (targetType and WS:FindFirstChild(targetType)) or WS:FindFirstChild("R15") or WS:FindFirstChild("R6")
 	if not rig then return { "No workspace.R15 / workspace.R6 rig found" } end
+	local motorMap = getMotorMap(rig)
 	local dp = WS:FindFirstChild("DefaultPoses")
 	local kfs = seq:GetChildren()
 	if #kfs == 0 then problems[#problems + 1] = "Sequence has no keyframes" end
@@ -992,7 +1280,7 @@ local function verifyEditor()
 			if not seen[p.Name] then
 				seen[p.Name] = true
 				local part = rig:FindFirstChild(p.Name, true)
-				local motor = part and part:FindFirstChildWhichIsA("Motor6D")
+				local motor = motorMap[p.Name] or (part and part:FindFirstChildWhichIsA("Motor6D"))
 				if (not part or not motor) and p.Name ~= "Camera" then
 					problems[#problems + 1] = "pose '" .. p.Name .. "' has no matching part or motor in the rig"
 				elseif motor and typeof(motor:GetAttribute("InitialC1")) ~= "CFrame" then
@@ -1049,7 +1337,8 @@ local function inspectId(id, add, tag)
 	else add(tag .. " KSP: failed (" .. tostring(seq) .. ")") end
 end
 
-local function buildDump(idText)
+local dumpCancelFlag = false
+local function buildDump(idText, onProgress)
 	local out = {}
 	local function add(s) out[#out + 1] = s end
 	add("=== CURLY IMPORTER DUMP === PlaceId " .. game.PlaceId .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
@@ -1226,13 +1515,18 @@ local function buildDump(idText)
 			table.insert(roots, lp:FindFirstChildOfClass("PlayerGui"))
 			table.insert(roots, lp:FindFirstChild("PlayerScripts"))
 		end
-		local scanned, found = 0, 0
+		local scanned, found, tStart = 0, 0, os.clock()
+		local stoppedReason = nil
 		for _, root in ipairs(roots) do
+			if stoppedReason then break end
 			for _, d in ipairs(root:GetDescendants()) do
 				if found >= 8 or scanned >= 900 then break end
+				if dumpCancelFlag then stoppedReason = "cancelled by user"; break end
+				if os.clock() - tStart > 25 then stoppedReason = "time budget reached (25s)"; break end
 				if d:IsA("LocalScript") or d:IsA("ModuleScript") then
 					scanned += 1
-					if scanned % 8 == 0 then task.wait() end
+					if scanned % 4 == 0 then task.wait() end
+					if onProgress and scanned % 25 == 0 then onProgress(scanned, found) end
 					local okd, src = pcall(decompile, d)
 					if okd and type(src) == "string" and (src:find("CustomAnimHandler", 1, true) or src:find("AnimationConstants", 1, true)
 						or (src:find("Singles", 1, true) and src:find("Loops", 1, true))) then
@@ -1243,7 +1537,7 @@ local function buildDump(idText)
 				end
 			end
 		end
-		add("  scanned " .. scanned .. " scripts, matches " .. found)
+		add("  scanned " .. scanned .. " scripts, matches " .. found .. (stoppedReason and (" (" .. stoppedReason .. ")") or ""))
 	else add("  decompile() not supported by this executor") end
 
 	add("")
@@ -1378,7 +1672,7 @@ label(header, "▶", 11, Color3.new(1, 1, 1), Enum.Font.GothamBold, {
 label(header, "Curly's Game Creator", 13, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 42, 0, 5), Size = UDim2.new(1, -170, 0, 17),
 })
-local subtitle = label(header, "Animations Importer", 10, COLORS.muted, Enum.Font.GothamMedium, {
+local subtitle = label(header, "Animations Importer v27", 10, COLORS.muted, Enum.Font.GothamMedium, {
 	Position = UDim2.new(0, 42, 0, 21), Size = UDim2.new(1, -170, 0, 13),
 })
 local closeBtn = button(header, "X", Color3.fromRGB(190, 70, 80), UDim2.fromOffset(26, 26), nil, 12)
@@ -1389,13 +1683,21 @@ local pageBtn = button(header, "Settings", COLORS.field, UDim2.fromOffset(60, 26
 pageBtn.Position = UDim2.new(1, -132, 0.5, -13)
 
 do
-	local dragging, dragStart, startPos
+	local dragging, dragStart, startPos, dragConn
+	local function stopDragConn()
+		if dragConn then dragConn:Disconnect(); dragConn = nil end
+	end
+	track({ Disconnect = stopDragConn })
 	track(header.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			stopDragConn()
 			dragging, dragStart, startPos = true, input.Position, card.Position
-			track(input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then dragging = false end
-			end))
+			dragConn = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					stopDragConn()
+				end
+			end)
 		end
 	end))
 	track(UIS.InputChanged:Connect(function(input)
@@ -1435,9 +1737,9 @@ local function nextOrder() order += 1; return order end
 
 -- ---------- Main page ----------
 local idSection = new("Frame", { Size = UDim2.new(1, 0, 0, 56), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, body)
-label(idSection, "ANIMATION ID", 10, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(1, 0, 0, 14) })
+label(idSection, "ANIMATION ID", 10, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(0.45, 0, 0, 14) })
 local idBox = new("TextBox", {
-	Position = UDim2.new(0, 0, 0, 18), Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = COLORS.field,
+	Position = UDim2.new(0, 0, 0, 18), Size = UDim2.new(1, -40, 0, 36), BackgroundColor3 = COLORS.field,
 	BorderSizePixel = 0, Text = "507770677", PlaceholderText = "Paste an animation or emote ID...",
 	PlaceholderColor3 = COLORS.muted, TextColor3 = COLORS.text, Font = Enum.Font.GothamMedium,
 	TextSize = 15, ClearTextOnFocus = false,
@@ -1448,6 +1750,88 @@ local idStroke = new("UIStroke", { Color = COLORS.stroke, Thickness = 1 }, idBox
 track(idBox.Focused:Connect(function() idStroke.Color = COLORS.accentA end))
 track(idBox.FocusLost:Connect(function() idStroke.Color = COLORS.stroke end))
 do
+	local favBtn = button(idSection, "☆", COLORS.field, UDim2.fromOffset(34, 36), nil, 16)
+	favBtn.Position = UDim2.new(1, -34, 0, 18)
+	local recentToggle = new("TextButton", {
+		Position = UDim2.new(0.45, 0, 0, 0), Size = UDim2.new(0.55, 0, 0, 14), BackgroundTransparency = 1,
+		Text = "Recent (0) ▾", TextColor3 = COLORS.muted, Font = Enum.Font.GothamBold, TextSize = 10,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	}, idSection)
+	local recentOpen = false
+	local recentPanel = new("ScrollingFrame", {
+		Size = UDim2.new(1, 0, 0, 118), BackgroundColor3 = COLORS.panel, BorderSizePixel = 0,
+		ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
+		Visible = false, LayoutOrder = nextOrder(),
+	}, body)
+	round(recentPanel, 9)
+	pad(recentPanel, 6, 6)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, recentPanel)
+	local recentRows = {}
+	local function refreshFav()
+		local digits = longestDigits(idBox.Text)
+		local isFav = digits ~= "" and v27.isFavorite(digits)
+		favBtn.Text = isFav and "★" or "☆"
+		favBtn.TextColor3 = isFav and COLORS.warn or COLORS.muted
+	end
+	local function refreshRecent()
+		local list = v27.data.recent
+		recentToggle.Text = "Recent (" .. #list .. ") " .. (recentOpen and "▴" or "▾")
+		for _, r in ipairs(recentRows) do r:Destroy() end
+		recentRows = {}
+		if not recentOpen then return end
+		if #list == 0 then
+			recentRows[1] = label(recentPanel, "No recent IDs yet.", 10, COLORS.muted, Enum.Font.Gotham, {
+				Size = UDim2.new(1, -6, 0, 22),
+			})
+			return
+		end
+		local clr = button(recentPanel, "Clear recent history", COLORS.field, UDim2.new(1, -4, 0, 22), function()
+			v27.clearRecent()
+			setStatus("Recent history cleared.", "ok")
+		end, 10)
+		clr.LayoutOrder = 999
+		clr.TextColor3 = COLORS.muted
+		recentRows[#recentRows + 1] = clr
+		for idx, item in ipairs(list) do
+			local row = new("TextButton", {
+				Text = "", Size = UDim2.new(1, -4, 0, 30), BackgroundColor3 = COLORS.field,
+				BorderSizePixel = 0, LayoutOrder = idx,
+			}, recentPanel)
+			round(row, 7)
+			local prefix = v27.isFavorite(item.id) and "★ " or ""
+			label(row, prefix .. v27.displayName(item.id, item.name), 10, COLORS.text, Enum.Font.GothamBold, {
+				Position = UDim2.new(0, 8, 0, 2), Size = UDim2.new(1, -52, 0, 14), TextTruncate = Enum.TextTruncate.AtEnd,
+			})
+			label(row, item.id .. "  ·  " .. (item.rig or "?"), 9, COLORS.muted, Enum.Font.Code, {
+				Position = UDim2.new(0, 8, 0, 16), Size = UDim2.new(1, -52, 0, 12), TextTruncate = Enum.TextTruncate.AtEnd,
+			})
+			local star = button(row, v27.isFavorite(item.id) and "★" or "☆", COLORS.panel, UDim2.fromOffset(24, 22), function()
+				local added = v27.toggleFavorite(item.id, item.name, item.rig)
+				setStatus((added and "Added " or "Removed ") .. item.id .. (added and " to favorites." or " from favorites."), "ok")
+			end, 12)
+			star.Position = UDim2.new(1, -28, 0.5, -11)
+			star.TextColor3 = v27.isFavorite(item.id) and COLORS.warn or COLORS.muted
+			row.MouseButton1Click:Connect(function()
+				idBox.Text = item.id
+				recentOpen = false
+				recentPanel.Visible = false
+				refreshRecent()
+				setStatus("Loaded recent ID " .. item.id .. ".", "info")
+			end)
+			recentRows[#recentRows + 1] = row
+		end
+	end
+	track(favBtn.MouseButton1Click:Connect(function()
+		local digits = longestDigits(idBox.Text)
+		if digits == "" then setStatus("Enter an animation ID first.", "warn"); return end
+		local added = v27.toggleFavorite(digits, v27.displayName(digits), (settings.rig == "AUTO") and detectTargetRig() or settings.rig)
+		setStatus((added and "Added " or "Removed ") .. digits .. (added and " to favorites." or " from favorites."), "ok")
+	end))
+	track(recentToggle.MouseButton1Click:Connect(function()
+		recentOpen = not recentOpen
+		recentPanel.Visible = recentOpen
+		refreshRecent()
+	end))
 	local cleaning = false
 	track(idBox:GetPropertyChangedSignal("Text"):Connect(function()
 		if cleaning then return end
@@ -1457,7 +1841,10 @@ do
 			idBox.Text = cleaned
 			cleaning = false
 		end
+		refreshFav()
 	end))
+	table.insert(v27.onChange, function() refreshFav(); refreshRecent() end)
+	refreshFav(); refreshRecent()
 end
 
 local settingsRow = new("Frame", { Size = UDim2.new(1, 0, 0, 50), BackgroundTransparency = 1, LayoutOrder = nextOrder() }, body)
@@ -1489,28 +1876,28 @@ refreshSeg()
 table.insert(accentRefreshers, refreshSeg)
 table.insert(settingRefreshers, refreshSeg)
 
-local fpsCol = new("Frame", {
+local speedCol = new("Frame", {
 	Position = UDim2.new(0.56, 5, 0, 0), Size = UDim2.new(0.44, -5, 1, 0), BackgroundTransparency = 1,
 }, settingsRow)
-label(fpsCol, "SPEED", 10, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(1, 0, 0, 14) })
-local fpsBox = new("Frame", {
+label(speedCol, "SPEED", 10, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(1, 0, 0, 14) })
+local speedBox = new("Frame", {
 	Position = UDim2.new(0, 0, 0, 18), Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = COLORS.field, BorderSizePixel = 0,
-}, fpsCol)
-round(fpsBox, 9)
-local fpsLabel = label(fpsBox, "1.00x", 12, COLORS.text, Enum.Font.GothamBold, {
+}, speedCol)
+round(speedBox, 9)
+local speedLabel = label(speedBox, "1.00x", 12, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 28, 0, 0), Size = UDim2.new(1, -56, 1, 0), TextXAlignment = Enum.TextXAlignment.Center,
 })
-local function refreshFps() fpsLabel.Text = string.format("%.2fx", settings.speed) end
-local function setFps(v)
+local function refreshSpeed() speedLabel.Text = string.format("%.2fx", settings.speed) end
+local function setSpeed(v)
 	settings.speed = math.clamp(math.floor(v * 100 + 0.5) / 100, 0.25, 4)
-	refreshFps(); saveSettings()
+	refreshSpeed(); saveSettings()
 end
-refreshFps()
-table.insert(settingRefreshers, refreshFps)
-local fpsMinus = button(fpsBox, "−", COLORS.field, UDim2.fromOffset(28, 30), function() setFps(settings.speed - 0.25) end, 16)
-fpsMinus.BackgroundTransparency = 1
-local fpsPlus = button(fpsBox, "+", COLORS.field, UDim2.fromOffset(28, 30), function() setFps(settings.speed + 0.25) end, 16)
-fpsPlus.Position = UDim2.new(1, -28, 0, 0); fpsPlus.BackgroundTransparency = 1
+refreshSpeed()
+table.insert(settingRefreshers, refreshSpeed)
+local speedMinus = button(speedBox, "−", COLORS.field, UDim2.fromOffset(28, 30), function() setSpeed(settings.speed - 0.25) end, 16)
+speedMinus.BackgroundTransparency = 1
+local speedPlus = button(speedBox, "+", COLORS.field, UDim2.fromOffset(28, 30), function() setSpeed(settings.speed + 0.25) end, 16)
+speedPlus.Position = UDim2.new(1, -28, 0, 0); speedPlus.BackgroundTransparency = 1
 
 local importWrap = new("Frame", {
 	Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, LayoutOrder = nextOrder(),
@@ -1656,10 +2043,44 @@ addCycle("Intensity", "intensity", { 0.5, 0.75, 1, 1.25, 1.5 }, function(v) retu
 addCycle("Trim start", "trimStart", { 0, 10, 20, 30, 40 }, function(v) return v .. "%" end)
 addCycle("Trim end", "trimEnd", { 0, 10, 20, 30, 40 }, function(v) return v .. "%" end)
 
+local function addStepper(text, key, stepVal, minVal, maxVal, wrap, fmt)
+	local row = rowFrame(text)
+	local val = new("TextButton", {
+		Position = UDim2.new(1, -108, 0, 0), Size = UDim2.fromOffset(48, 34), BackgroundTransparency = 1,
+		Text = "", TextColor3 = COLORS.text, Font = Enum.Font.GothamBold, TextSize = 11,
+	}, row)
+	local function refresh() val.Text = fmt(settings[key]) end
+	refresh()
+	table.insert(settingRefreshers, refresh)
+	local function bump(d)
+		local nv = math.floor((settings[key] + d) * 100 + 0.5) / 100
+		if wrap then
+			local span = maxVal - minVal
+			while nv > maxVal do nv -= span end
+			while nv <= minVal do nv += span end
+		else
+			nv = math.clamp(nv, minVal, maxVal)
+		end
+		settings[key] = nv; refresh(); saveSettings()
+	end
+	local minus = button(row, "−", COLORS.field, UDim2.fromOffset(24, 22), function() bump(-stepVal) end, 14)
+	minus.Position = UDim2.new(1, -134, 0.5, -11)
+	local plus = button(row, "+", COLORS.field, UDim2.fromOffset(24, 22), function() bump(stepVal) end, 14)
+	plus.Position = UDim2.new(1, -34, 0.5, -11)
+	track(val.MouseButton1Click:Connect(function() settings[key] = 0; refresh(); saveSettings() end))
+end
+
 sectionTitle("CONVERSION")
 addToggle("Fix R15 / R6 joint axes", "fixAxes")
+addToggle("Blend R15 elbows/knees into R6", "blendR6Limbs")
 addCycle("Animation rig (override)", "sourceRig", { "AUTO", "R15", "R6" }, function(v)
 	return v == "AUTO" and "Auto" or v
+end)
+addStepper("Height offset (Y)", "offsetY", 0.25, -5, 5, false, function(v)
+	return string.format("%+.2f", v)
+end)
+addStepper("Turn / Yaw (tap resets)", "yawOffset", 15, -180, 180, true, function(v)
+	return string.format("%+.0f°", v)
 end)
 
 sectionTitle("KEYFRAMES")
@@ -1717,6 +2138,28 @@ do
 	plus.Position = UDim2.new(1, -36, 0.5, -11)
 end
 
+sectionTitle("GAME PROFILE (PLACE " .. tostring(game.PlaceId) .. ")")
+do
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = snext() }, sbody)
+	local saveProfBtn = button(row, "Save game profile", COLORS.field, UDim2.new(0.5, -4, 1, 0), function()
+		v27.saveProfile()
+		setStatus("Saved profile for PlaceId " .. v27.placeKey .. ".", "ok")
+		log("Saved game profile for PlaceId " .. v27.placeKey, "ok")
+	end, 11)
+	local clearProfBtn = button(row, "Clear profile", COLORS.field, UDim2.new(0.5, -4, 1, 0), function()
+		if not v27.hasProfile() then setStatus("No profile saved for this game.", "warn"); return end
+		v27.clearProfile()
+		setStatus("Cleared profile for PlaceId " .. v27.placeKey .. ".", "ok")
+		log("Cleared game profile for PlaceId " .. v27.placeKey, "info")
+	end, 11)
+	clearProfBtn.Position = UDim2.new(0.5, 4, 0, 0)
+	local function refreshProf()
+		saveProfBtn.Text = v27.hasProfile() and "Update profile ✓" or "Save game profile"
+	end
+	table.insert(v27.onChange, refreshProf)
+	refreshProf()
+end
+
 sectionTitle("TOOLS")
 addToggle("Refresh timeline after import", "refreshTimeline")
 do
@@ -1746,20 +2189,35 @@ do
 	b2.Position = UDim2.new(0.5, 4, 0, 0)
 end
 do
-	local dumpBtn
+	local dumpBtn, dumping = nil, false
 	dumpBtn = button(sbody, "Dump game data (copy + save file)", COLORS.field, UDim2.new(1, 0, 0, 34), function()
+		if dumping then
+			dumpCancelFlag = true
+			dumpBtn.Text = "Stopping dump..."
+			return
+		end
 		if busy then setStatus("Wait for the current task to finish.", "warn"); return end
 		busy = true
+		dumping = true
+		dumpCancelFlag = false
+		dumpBtn.Text = "Stop dump"
 		setStatus("Collecting data...", "busy")
 		task.spawn(function()
-			local ok, text = pcall(buildDump, idBox.Text)
+			local ok, text = pcall(buildDump, idBox.Text, function(scanned, found)
+				setStatus("Collecting data... (" .. scanned .. " scripts, " .. found .. " matches)", "busy")
+			end)
+			local wasCancelled = dumpCancelFlag
 			busy = false
+			dumping = false
+			dumpCancelFlag = false
+			if dumpBtn.Parent then dumpBtn.Text = "Dump game data (copy + save file)" end
 			if not ok then
 				setStatus("Dump failed.", "error"); log(tostring(text), "error"); return
 			end
 			local copied = pcall(function() setclipboard(text) end)
 			local saved = pcall(function() writefile("CurlyDump.txt", text) end)
-			setStatus("Dump ready (" .. #text .. " chars)" .. (copied and " - copied to clipboard" or "")
+			local prefix = wasCancelled and "Partial dump ready (" or "Dump ready ("
+			setStatus(prefix .. #text .. " chars)" .. (copied and " - copied to clipboard" or "")
 				.. (saved and " - saved as CurlyDump.txt" or "") .. ".", (copied or saved) and "ok" or "warn")
 		end)
 	end, 11)
@@ -1782,7 +2240,7 @@ do
 	title("BASIC STEPS")
 	text("1. Open the animation editor and pick your rig (R15 or R6).\n2. Paste an animation ID or a catalog emote ID.\n3. Press Import animation.\n4. Preview it with the game's own timeline.\n5. Press the game's Finish button and name it. Use Load to open it again later.")
 	title("ANIMATION INSPECTOR")
-	text("Find animation IDs without leaving the game. Main screen > Animation Inspector.\nPlaying: what your character is playing right now (play an emote and it shows up).\nCharacter: animations stored in your character (walk, idle, jump...).\nGame: animations found in the place. Press Refresh to scan again.\nTap a row to preview it. Drag the preview to rotate, use - and + to zoom.\nImport: brings it into the editor right away. Use ID: only fills the ID box, so you can change settings first.\nTest on me: plays it on your character; press again to stop. Speed only affects the preview and the test.")
+	text("Find animation IDs without leaving the game. Main screen > Animation Inspector.\nPlaying: what your character is playing right now (play an emote and it shows up).\nCharacter: animations stored in your character (walk, idle, jump...).\nGame: animations found in the place. Press Refresh to scan again.\nLibrary: your saved exports/recordings (CurlyAnim_*.json) and favorites. Rename, delete, favorite or import them in one tap.\nTap a row to preview it. Drag the preview to rotate, use - and + to zoom.\nImport: brings it into the editor right away. Use ID: only fills the ID box, so you can change settings first.\nTest on me: plays it on your character; press again to stop. Speed only affects the preview and the test.")
 	title("WHERE TO USE IT")
 	text("Emote or dance: any animation, Loop On or Off.\nWalk or idle: keep Loop On. The game saves it as a Loop, which is what walk and idle need.\nOne-shot action (wave, punch): turn Loop Off, so it saves as a Single.")
 	title("ID BOX")
@@ -1794,7 +2252,9 @@ do
 	title("ANIMATION SETTINGS")
 	text("Loop: On, Off, or copy the original.\nPriority: how strongly it overrides other animations. Leave on Auto.\nMirror: swaps left and right.\nReverse: plays it backwards.\nPing-pong: forward then backward, good for idles.\nSeamless loop: crossfades the last part into the first pose so loops don't jump. Blend length sets how long that fade is.\nIntensity: 50% to 150%, makes movements smaller or bigger.\nTrim start/end: cuts a part off the beginning or end.")
 	title("CONVERSION AND KEYFRAMES")
-	text("Fix R15 / R6 joint axes: keep On. It stops limbs from twisting when converting between rigs.\nAnimation rig override: use only if the animation looks twisted and Auto picked the wrong rig.\nRemove redundant keyframes: drops only frames that a straight line between neighbours already reproduces, so detail stays.\nKeyframe limit: use if the game freezes or lags on long animations. It keeps the important moments (impacts, direction changes, pauses) and drops the rest.")
+	text("Fix R15 / R6 joint axes: keep On. It stops limbs from twisting when converting between rigs.\nBlend R15 elbows/knees into R6: mixes part of lower-arm/leg and hand/foot rotation into R6 limbs for more expressive poses.\nHeight offset (Y) / Turn (Yaw): shifts the whole animation up/down or rotates it around Y (tap the value to reset to 0).\nAnimation rig override: use only if the animation looks twisted and Auto picked the wrong rig.\nRemove redundant keyframes: drops only frames that a straight line between neighbours already reproduces, so detail stays.\nKeyframe limit: use if the game freezes or lags on long animations. It keeps the important moments (impacts, direction changes, pauses) and drops the rest.")
+	title("RECENT IDS, FAVORITES & PROFILES")
+	text("Recent: tap Recent on the main screen to pick from the last 20 imported, exported or recorded IDs.\nFavorites (☆ / ★): star IDs from the main screen, Recent list or Inspector Library.\nGame profile: save your preferred settings per PlaceId under Settings > Game Profile; they load automatically next time you open that game.\nRig change alert: warns you when the editor switches between R15 and R6 while Target rig is locked.")
 	title("IF SOMETHING LOOKS WRONG")
 	text("Save menu does not appear after Next: turn off Refresh timeline after import (Settings > Tools) and open Show details. Lines starting with Editor check or [game error] say what the game complained about.\nTwisted limbs: try the Target rig buttons, or toggle Fix axes.\nR15 animation in an R6 editor: it is approximated, because R6 has fewer joints.\nTimeline stuck or empty: Settings > Repair timeline, then import again.\nStill broken: use Dump game data and send the file to whoever helps you.\nThe preview in the editor can look stiff; always test the saved animation in-game.")
 end
@@ -1836,7 +2296,7 @@ resizeCard()
 goPage = function(p)
 	page = p
 	pageBtn.Text = (p == "main") and "Settings" or "Back"
-	subtitle.Text = (p == "main" and "Animations Importer") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
+	subtitle.Text = (p == "main" and "Animations Importer v27") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
 	resizeCard()
 end
 track(pageBtn.MouseButton1Click:Connect(function()
@@ -1893,6 +2353,7 @@ local function doImport()
 
 	setStatus("Building keyframes...", "busy")
 	local count, duration, src = writeSequence(samples, meta, targetType)
+	v27.addRecent(digits, v27.displayName(digits), src or targetType)
 
 	local msg = string.format("Done! %d keyframes, %.2f s. Play it with the game's timeline, then press Finish to save.", count, duration)
 	local kind = "ok"
@@ -1903,7 +2364,7 @@ local function doImport()
 		msg = msg .. string.format(" Note: this is an %s animation converted to %s, so some joints are approximated.", src, targetType)
 		kind = "warn"
 	end
-	local problems = verifyEditor()
+	local problems = verifyEditor(targetType)
 	if #problems > 0 then
 		for i = 1, math.min(#problems, 8) do log("Editor check: " .. problems[i], "warn") end
 		msg = msg .. " Warning: the game's save menu may not work with this timeline (see details)."
@@ -1957,6 +2418,7 @@ local function doExport()
 	if not samples then setStatus(PRIVATE_MSG, "error"); return end
 	local ok, err = saveToLibrary(digits, samples, meta)
 	if ok then
+		v27.addRecent(digits, v27.displayName(digits), (meta and meta.sourceRig) or "?")
 		setStatus("Saved ID " .. digits .. " (" .. #samples .. " samples). Now open the editor, paste the same ID and press Import.", "ok")
 		log("Wrote " .. libFile(digits), "ok")
 	else
@@ -1971,6 +2433,7 @@ end))
 
 -- Record: capture the standard animation transforms of your own character while it plays
 local recording, recSamples, recConn, recRig = false, {}, nil, "R15"
+track({ Disconnect = function() if recConn then recConn:Disconnect(); recConn = nil end end })
 local function finishRecording()
 	if recConn then recConn:Disconnect(); recConn = nil end
 	recording = false
@@ -1988,6 +2451,7 @@ local function finishRecording()
 		log(tostring(err), "error")
 		return
 	end
+	v27.addRecent(tostring(n), v27.displayName(tostring(n), "Recorded #" .. n), recRig)
 	idBox.Text = tostring(n)
 	setStatus(string.format("Saved as ID %d (%d frames, %.1f s). Paste that ID in the editor and press Import. Use Trim to cut idle time.",
 		n, #recSamples, recSamples[#recSamples].time), "ok")
@@ -2007,12 +2471,54 @@ track(recordBtn.MouseButton1Click:Connect(function()
 	recording = true
 	recordBtn.Text = "Stop recording"
 	setStatus("Recording... play your emote in the game, then press Stop.", "busy")
-	recConn = track(RunService.RenderStepped:Connect(function()
+	recConn = RunService.RenderStepped:Connect(function()
 		local t = os.clock() - start
 		if t > 60 then finishRecording(); return end
 		recSamples[#recSamples + 1] = { time = t, data = readTransforms(ch) }
-	end))
+	end)
 end))
+
+-- Editor rig change detector (watches Workspace.DefaultPoses)
+do
+	local lastRig, elapsed, dpConns = detectTargetRig(), 0, {}
+	local function checkRigChange()
+		local dp = WS:FindFirstChild("DefaultPoses")
+		if not dp then return end
+		local cur = detectTargetRig()
+		if cur ~= lastRig then
+			local prev = lastRig
+			lastRig = cur
+			log("Editor rig changed: " .. prev .. " -> " .. cur, "warn")
+			if settings.rig == "AUTO" then
+				if not busy then setStatus("Editor rig changed to " .. cur .. " (Auto active).", "info") end
+			elseif settings.rig ~= cur then
+				setStatus("Editor switched to " .. cur .. ", but Target rig is locked to " .. settings.rig .. ". Switch to Auto or " .. cur .. ".", "warn")
+			end
+		end
+	end
+	local hookedDp
+	local function hookDp()
+		local dp = WS:FindFirstChild("DefaultPoses")
+		if dp == hookedDp then return end
+		for _, c in ipairs(dpConns) do pcall(function() c:Disconnect() end) end
+		dpConns = {}
+		hookedDp = dp
+		if dp then
+			dpConns[1] = dp.ChildAdded:Connect(function() task.defer(checkRigChange) end)
+			dpConns[2] = dp.ChildRemoved:Connect(function() task.defer(checkRigChange) end)
+		end
+		checkRigChange()
+	end
+	track({ Disconnect = function() for _, c in ipairs(dpConns) do pcall(function() c:Disconnect() end) end end })
+	hookDp()
+	track(RunService.Heartbeat:Connect(function(dt)
+		elapsed += dt
+		if elapsed < 1 then return end
+		elapsed = 0
+		hookDp()
+		checkRigChange()
+	end))
+end
 
 -- Show errors thrown by the game itself (helps find why a menu doesn't open)
 do
@@ -2035,11 +2541,25 @@ end
 local function buildInspector()
 	local lp = Players.LocalPlayer
 	local tab, selectedId = "Playing", ""
-	local mine, found = {}, {}
-	local scannedMine, scannedGame = false, false
+	local mine, found, libItems = {}, {}, {}
+	local scannedMine, scannedGame, scannedLib = false, false, false
+	local selectedItem = nil
 	local speeds, speedIdx = { 0.25, 0.5, 1, 1.5, 2 }, 3
-	local model, animator, previewTrack, testTrack
+	local model, animator, previewTrack, testTrack, previewAnim, testAnim, testStoppedConn
 	local yaw, pitch, dist = 180, 12, 7
+	local cachedSkinDesc, currentPreviewRig = nil, nil
+	local previewRigMode = "AUTO"   -- "AUTO" | "R15" | "R6"
+	local rigCache = {}             -- [numericId] = "R15" | "R6"
+	local selectSeq, buildSeq, scanSeq = 0, 0, 0
+	local scanningGame = false
+	local scanStatusText = ""
+	local previewKfsHash = nil
+	local previewFileConn = nil
+	local previewFileActive = false
+	local previewFileSamples = nil
+	local previewFileSrcRig = nil
+	local previewFileDur = 0
+	local previewFileTime = 0
 
 	local function character() return lp and lp.Character end
 	local function animatorOf(ch)
@@ -2051,10 +2571,10 @@ local function buildInspector()
 	local left = new("Frame", { Position = UDim2.new(0, 10, 0, 4), Size = UDim2.new(0.55, -15, 1, -14), BackgroundTransparency = 1 }, ibody)
 	local right = new("Frame", { Position = UDim2.new(0.55, 5, 0, 4), Size = UDim2.new(0.45, -15, 1, -14), BackgroundTransparency = 1 }, ibody)
 
-	local tabs, tabButtons = { "Playing", "Character", "Game" }, {}
+	local tabs, tabButtons = { "Playing", "Character", "Game", "Library" }, {}
 	for i, name in ipairs(tabs) do
-		local b = button(left, name, COLORS.field, UDim2.new(1 / 3, -3, 0, 28), nil, 10)
-		b.Position = UDim2.new((i - 1) / 3, (i - 1) * 1.5, 0, 0)
+		local b = button(left, name, COLORS.field, UDim2.new(0.25, -3, 0, 28), nil, 9)
+		b.Position = UDim2.new((i - 1) * 0.25, (i - 1) * 1, 0, 0)
 		tabButtons[name] = b
 	end
 
@@ -2076,6 +2596,27 @@ local function buildInspector()
 	round(listFrame, 10)
 	pad(listFrame, 5, 5)
 	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
+
+	-- Library action bar (visible only on the Library tab)
+	local libBar = new("Frame", {
+		Position = UDim2.new(0, 0, 1, -56), Size = UDim2.new(1, 0, 0, 56),
+		BackgroundTransparency = 1, Visible = false,
+	}, left)
+	local renameBox = new("TextBox", {
+		Position = UDim2.new(0, 0, 0, 0), Size = UDim2.new(1, -62, 0, 24), BackgroundColor3 = COLORS.field,
+		BorderSizePixel = 0, Text = "", PlaceholderText = "Custom name for selected item...",
+		PlaceholderColor3 = COLORS.muted, TextColor3 = COLORS.text, Font = Enum.Font.Gotham, TextSize = 10,
+		ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left,
+	}, libBar)
+	round(renameBox, 7)
+	pad(renameBox, 7, 0)
+	local renameBtn = button(libBar, "Rename", COLORS.field, UDim2.fromOffset(58, 24), nil, 10)
+	renameBtn.Position = UDim2.new(1, -58, 0, 0)
+	local libFavBtn = button(libBar, "☆ Fav", COLORS.field, UDim2.new(0.5, -3, 0, 26), nil, 10)
+	libFavBtn.Position = UDim2.new(0, 0, 0, 30)
+	local libDelBtn = button(libBar, "Delete", Color3.fromRGB(130, 52, 62), UDim2.new(0.5, -3, 0, 26), nil, 10)
+	libDelBtn.Position = UDim2.new(0.5, 3, 0, 30)
+	local delArmedId, delArmedAt = nil, 0
 
 	local view = new("ViewportFrame", {
 		Size = UDim2.new(1, 0, 1, -124), BackgroundColor3 = COLORS.panel, BorderSizePixel = 0, Active = true,
@@ -2104,7 +2645,15 @@ local function buildInspector()
 	local testBtn, speedBtn = pair(-58, "Test on me", "Speed 1x")
 	local copyNum, copyFull = pair(-28, "Copy ID", "Copy rbxasset")
 
-	-- ---------- Preview ----------
+	-- ---------- Preview (forced to your avatar skin, auto R15/R6) ----------
+	local rigBadge = button(view, "Auto · R15", COLORS.field, UDim2.fromOffset(74, 22), nil, 9)
+	rigBadge.Position = UDim2.new(0, 6, 0, 6)
+	local function updateRigBadge(targetRig)
+		local shownRig = targetRig or currentPreviewRig or "R15"
+		rigBadge.Text = (previewRigMode == "AUTO") and ("Auto · " .. shownRig) or shownRig
+		rigBadge.TextColor3 = (previewRigMode == "AUTO") and COLORS.text or COLORS.warn
+	end
+
 	local function updateCamera()
 		if not model or not model.PrimaryPart then return end
 		local center = model.PrimaryPart.Position
@@ -2113,80 +2662,504 @@ local function buildInspector()
 		viewCam.CFrame = CFrame.new(center + offset, center)
 	end
 
-	local function destroyPreview()
-		if previewTrack then pcall(function() previewTrack:Stop(0) end) end
-		if model then model:Destroy() end
-		model, animator, previewTrack = nil, nil, nil
+	local function stopPreviewFile()
+		previewFileActive = false
+		previewFileSamples = nil
+		previewFileSrcRig = nil
+		previewFileDur = 0
+		previewFileTime = 0
+		if previewFileConn then
+			previewFileConn:Disconnect()
+			previewFileConn = nil
+		end
+		if model then
+			for _, m in pairs(getMotorMap(model)) do
+				pcall(function() m.Transform = CFrame.new() end)
+			end
+		end
 	end
 
-	local function buildPreview()
-		destroyPreview()
-		local ch = character()
-		if not ch then return end
-		local wasArchivable = ch.Archivable
-		ch.Archivable = true
-		local clone = ch:Clone()
-		ch.Archivable = wasArchivable
-		if not clone then return end
+	local function stopPreviewTrack()
+		stopPreviewFile()
+		if previewTrack then pcall(function() previewTrack:Stop(0); previewTrack:Destroy() end) end
+		if previewAnim then pcall(function() previewAnim:Destroy() end) end
+		previewTrack, previewAnim, previewKfsHash = nil, nil, nil
+	end
+
+	local function destroyPreview()
+		buildSeq += 1
+		stopPreviewTrack()
+		if model then model:Destroy() end
+		model, animator, currentPreviewRig = nil, nil, nil
+	end
+
+	local function playPreviewSamples(samples, srcRig)
+		stopPreviewTrack()
+		if not model or not samples or #samples == 0 then return false end
+		local targetRig = currentPreviewRig or rigTypeOf(model)
+		local src = (srcRig == "R15" or srcRig == "R6") and srcRig or targetRig
+		local motors = getMotorMap(model)
+		local t0 = samples[1].time
+		local dur = math.max(samples[#samples].time - t0, 0)
+		previewFileSamples = samples
+		previewFileSrcRig = src
+		previewFileDur = dur
+		previewFileTime = 0
+		previewFileActive = true
+
+		local function applyFrame(t)
+			local data = sampleAt(samples, t0 + t)
+			if src ~= targetRig then
+				data = convertSample(data, src, targetRig)
+			end
+			for name, m in pairs(motors) do
+				m.Transform = data[name] or CFrame.new()
+			end
+		end
+
+		applyFrame(0)
+		previewFileConn = RunService.RenderStepped:Connect(function(dt)
+			if not previewFileActive or not model or model.Parent ~= world then
+				stopPreviewFile()
+				return
+			end
+			if dur > 0 then
+				previewFileTime = (previewFileTime + dt * speeds[speedIdx]) % dur
+			else
+				previewFileTime = 0
+			end
+			applyFrame(previewFileTime)
+		end)
+		return true
+	end
+
+	local function getMySkinDescription()
+		if cachedSkinDesc then return cachedSkinDesc end
+		if not lp then return nil end
+		for attempt = 1, 2 do
+			local ok, desc = pcall(function()
+				return Players:GetHumanoidDescriptionFromUserId(lp.UserId)
+			end)
+			if ok and desc then
+				cachedSkinDesc = desc
+				return desc
+			end
+			if attempt == 1 then task.wait(0.25) else
+				log("Inspector: couldn't load your avatar skin (" .. tostring(desc) .. ")", "warn")
+			end
+		end
+		return nil
+	end
+
+	-- Builds the preview NPC strictly from the user's own Roblox skin (works with no Character in editor).
+	local function buildPreview(targetRig, force)
+		if targetRig ~= "R15" and targetRig ~= "R6" then
+			targetRig = (previewRigMode ~= "AUTO") and previewRigMode or currentPreviewRig or detectTargetRig()
+		end
+		if targetRig ~= "R15" and targetRig ~= "R6" then targetRig = "R15" end
+		if not force and model and currentPreviewRig == targetRig and model.Parent == world then
+			updateRigBadge(targetRig)
+			return true
+		end
+
+		buildSeq += 1
+		local myBuild = buildSeq
+		stopPreviewTrack()
+		if model then model:Destroy(); model, animator, currentPreviewRig = nil, nil, nil end
+		rigBadge.Text = "Loading..."
+
+		local desc = getMySkinDescription()
+		if myBuild ~= buildSeq then return false end
+		if not desc then
+			updateRigBadge(targetRig)
+			idLbl.Text = "Skin load failed — tap Refresh"
+			return false
+		end
+
+		local enumRig = (targetRig == "R6") and Enum.HumanoidRigType.R6 or Enum.HumanoidRigType.R15
+		local descClone = desc:Clone()
+		local ok, clone = pcall(function()
+			return Players:CreateHumanoidModelFromDescription(descClone, enumRig)
+		end)
+		pcall(function() descClone:Destroy() end)
+		if myBuild ~= buildSeq then
+			if ok and clone then clone:Destroy() end
+			return false
+		end
+		if not ok or not clone then
+			log("Inspector: couldn't create " .. targetRig .. " NPC from your skin (" .. tostring(clone) .. ")", "warn")
+			updateRigBadge(targetRig)
+			return false
+		end
+
+		clone.Name = "CurlyPreviewSkinNPC"
 		for _, d in ipairs(clone:GetDescendants()) do
 			if d:IsA("LuaSourceContainer") or d:IsA("Sound") or d:IsA("ForceField") then
 				d:Destroy()
 			elseif d:IsA("BasePart") then
 				d.Anchored = false
 				d.CanCollide = false
+				d.CanQuery = false
+				d.CanTouch = false
 			end
 		end
 		local hum = clone:FindFirstChildOfClass("Humanoid")
 		local hrp = clone:FindFirstChild("HumanoidRootPart")
-		if not (hum and hrp) then clone:Destroy(); return end
+		if not (hum and hrp) then clone:Destroy(); updateRigBadge(targetRig); return false end
 		hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		hum.PlatformStand = false
 		clone.PrimaryPart = hrp
 		clone:PivotTo(CFrame.new(0, 3, 0))
 		hrp.Anchored = true
 		clone.Parent = world
 		model = clone
 		animator = hum:FindFirstChildOfClass("Animator") or new("Animator", {}, hum)
+		currentPreviewRig = targetRig
+		updateRigBadge(targetRig)
 		updateCamera()
+		RunService.Heartbeat:Wait()
+		return myBuild == buildSeq
 	end
 
 	local function loadOn(target, id)
 		local anim = new("Animation", { AnimationId = id })
 		local ok, at = pcall(function() return target:LoadAnimation(anim) end)
-		return ok and at or nil
+		if ok and at then return at, anim end
+		anim:Destroy()
+		return nil, nil
+	end
+
+	local function rigOfClip(clip)
+		if not clip or not clip:IsA("KeyframeSequence") then return nil end
+		local names = {}
+		for _, p in ipairs(clip:GetDescendants()) do
+			if p:IsA("Pose") then
+				local n = partName(p.Name)
+				if n then names[n] = true end
+			end
+		end
+		local r15, r6 = countRigNames(names)
+		if r15 > 0 and r15 >= r6 then return "R15" end
+		if r6 > 0 then return "R6" end
+		return nil
+	end
+
+	local function detectAnimRig(id)
+		local ok1, clip = withTimeout(5, function() return ACP:GetAnimationClipAsync(id) end)
+		if ok1 and clip then
+			local r = rigOfClip(clip)
+			pcall(function() clip:Destroy() end)
+			if r then return r end
+		end
+		local ok2, seq = withTimeout(5, function() return KSP:GetKeyframeSequenceAsync(id) end)
+		if ok2 and seq then
+			local r = rigOfClip(seq)
+			pcall(function() seq:Destroy() end)
+			if r then return r end
+		end
+		return nil
+	end
+
+	local function waitForPreviewMotion(mySeq, seconds)
+		local t0 = os.clock()
+		while os.clock() - t0 < seconds do
+			if mySeq ~= selectSeq then return nil end
+			if model and hasMovement(readTransforms(model)) then return true end
+			RunService.Heartbeat:Wait()
+		end
+		return false
 	end
 
 	local function stopTest()
-		if testTrack then pcall(function() testTrack:Stop() end) end
-		testTrack = nil
+		if testStoppedConn then testStoppedConn:Disconnect(); testStoppedConn = nil end
+		if testTrack then pcall(function() testTrack:Stop(); testTrack:Destroy() end) end
+		if testAnim then pcall(function() testAnim:Destroy() end) end
+		testTrack, testAnim = nil, nil
 		testBtn.Text = "Test on me"
 	end
-	track({ Disconnect = stopTest })   -- also stops it when the importer is closed
+	track({ Disconnect = function()
+		selectSeq += 1
+		scanSeq += 1
+		stopTest()
+		destroyPreview()
+		if cachedSkinDesc then pcall(function() cachedSkinDesc:Destroy() end); cachedSkinDesc = nil end
+	end })   -- clean up on close
 
-	local function select(name, rawId)
+	local function refreshLibBar()
+		local digits = longestDigits(selectedId)
+		if digits ~= "" then
+			local fav = v27.isFavorite(digits)
+			libFavBtn.Text = fav and "★ Unfav" or "☆ Fav"
+			libFavBtn.TextColor3 = fav and COLORS.warn or COLORS.text
+			renameBox.Text = v27.displayName(digits, selectedItem and selectedItem.name or "")
+		else
+			libFavBtn.Text = "☆ Fav"
+			libFavBtn.TextColor3 = COLORS.muted
+			renameBox.Text = ""
+		end
+		if delArmedId ~= digits then libDelBtn.Text = "Delete"; delArmedId = nil end
+	end
+
+	local function formatInfoLine(num, itemObj, rigHint)
+		local info = (num ~= "" and ("ID: " .. num)) or "Local KeyframeSequence"
+		local r = rigHint or (itemObj and itemObj.rig)
+		if r and r ~= "?" then info = info .. " · " .. r end
+		if itemObj and itemObj.dur and itemObj.dur > 0 then
+			info = info .. string.format(" · %.1fs", itemObj.dur)
+		end
+		if itemObj and itemObj.source and itemObj.source ~= "" then
+			info = info .. " · " .. itemObj.source
+		end
+		return info
+	end
+
+	local function playPreviewAsset(assetId)
+		stopPreviewTrack()
+		if not animator then return nil end
+		local tr, anim = loadOn(animator, assetId)
+		if tr then
+			previewTrack, previewAnim = tr, anim
+			tr.Looped = true
+			tr:Play(0.1)
+			tr:AdjustSpeed(speeds[speedIdx])
+		end
+		return tr
+	end
+
+	local function select(name, rawId, itemObj)
+		selectSeq += 1
+		local mySeq = selectSeq
+		stopTest()
+
+		-- Handle in-game KeyframeSequence entries found by global scan
+		if itemObj and itemObj.kfs then
+			selectedId = ""
+			selectedItem = itemObj
+			nameLbl.Text = name
+			local kfsRig = itemObj.rig
+			idLbl.Text = formatInfoLine("", itemObj, kfsRig)
+			refreshLibBar()
+			local desired = (previewRigMode ~= "AUTO") and previewRigMode or ((kfsRig == "R15" or kfsRig == "R6") and kfsRig) or currentPreviewRig or "R15"
+			task.spawn(function()
+				if not buildPreview(desired) or mySeq ~= selectSeq then return end
+				local okReg, hash = pcall(function() return KSP:RegisterKeyframeSequence(itemObj.kfs) end)
+				if mySeq ~= selectSeq then return end
+				if okReg and type(hash) == "string" and hash ~= "" then
+					previewKfsHash = hash
+					playPreviewAsset(hash)
+				else
+					local samples, meta = extractFromSequence(itemObj.kfs)
+					if samples and #samples > 0 then
+						playPreviewSamples(samples, (meta and meta.sourceRig) or kfsRig)
+					else
+						stopPreviewTrack()
+						idLbl.Text = (kfsRig and (kfsRig .. " · ") or "") .. "KFS preview blocked by executor"
+					end
+				end
+			end)
+			return
+		end
+
 		local num = longestDigits(rawId)
 		if num == "" then return end
-		stopTest()
 		selectedId = "rbxassetid://" .. num
+		selectedItem = itemObj
 		nameLbl.Text = name
-		idLbl.Text = "ID: " .. num
-		if not model then buildPreview() end
-		if not animator then return end
-		if previewTrack then pcall(function() previewTrack:Stop(0); previewTrack:Destroy() end) end
-		previewTrack = loadOn(animator, selectedId)
-		if previewTrack then
-			previewTrack.Looped = true
-			previewTrack:Play(0.1)
-			previewTrack:AdjustSpeed(speeds[speedIdx])
+
+		local savedSamples, savedMeta = nil, nil
+		if itemObj and itemObj.saved then
+			savedSamples, savedMeta = loadFromLibrary(num)
 		end
+
+		local knownRig = rigCache[num]
+		if not knownRig and savedMeta and (savedMeta.sourceRig == "R15" or savedMeta.sourceRig == "R6") then
+			knownRig = savedMeta.sourceRig
+			rigCache[num] = knownRig
+		end
+		if not knownRig and itemObj and (itemObj.rig == "R15" or itemObj.rig == "R6") then
+			knownRig = itemObj.rig
+			rigCache[num] = knownRig
+		end
+		local initialRig = (previewRigMode ~= "AUTO") and previewRigMode or knownRig or currentPreviewRig or detectTargetRig()
+		if initialRig ~= "R15" and initialRig ~= "R6" then initialRig = "R15" end
+		idLbl.Text = formatInfoLine(num, itemObj, knownRig or initialRig)
+		refreshLibBar()
+
+		-- Play saved keyframes directly on the preview NPC so private/local files animate outside their game.
+		if savedSamples and #savedSamples > 0 then
+			local fileRig = (savedMeta and (savedMeta.sourceRig == "R15" or savedMeta.sourceRig == "R6")) and savedMeta.sourceRig or initialRig
+			task.spawn(function()
+				if not buildPreview(initialRig) or mySeq ~= selectSeq then return end
+				playPreviewSamples(savedSamples, fileRig)
+			end)
+			return
+		end
+
+		-- Small local recording IDs (e.g. "1", "2") are offline files, not Roblox assets.
+		if itemObj and itemObj.saved and #num < 5 then
+			task.spawn(function()
+				if mySeq ~= selectSeq then return end
+				buildPreview(initialRig)
+				stopPreviewTrack()
+			end)
+			return
+		end
+
+		task.spawn(function()
+			if not buildPreview(initialRig) or mySeq ~= selectSeq then return end
+			playPreviewAsset(selectedId)
+
+			-- Auto-detect R15 vs R6 for the skin NPC if not forced and not already cached.
+			if previewRigMode == "AUTO" and not knownRig then
+				local det = detectAnimRig(selectedId)
+				if mySeq ~= selectSeq then return end
+				if det then
+					rigCache[num] = det
+					idLbl.Text = formatInfoLine(num, itemObj, det)
+					if det ~= currentPreviewRig then
+						if buildPreview(det) and mySeq == selectSeq then
+							playPreviewAsset(selectedId)
+						end
+					end
+				else
+					-- Fallback for restricted animations: test playback movement on both rigs.
+					local moved = waitForPreviewMotion(mySeq, 0.55)
+					if mySeq ~= selectSeq or moved == nil then return end
+					if moved then
+						rigCache[num] = currentPreviewRig
+						idLbl.Text = formatInfoLine(num, itemObj, currentPreviewRig)
+					else
+						local origRig = currentPreviewRig
+						local altRig = (origRig == "R15") and "R6" or "R15"
+						if buildPreview(altRig) and mySeq == selectSeq then
+							playPreviewAsset(selectedId)
+							local movedAlt = waitForPreviewMotion(mySeq, 0.65)
+							if mySeq ~= selectSeq or movedAlt == nil then return end
+							if movedAlt then
+								rigCache[num] = altRig
+								idLbl.Text = formatInfoLine(num, itemObj, altRig)
+							else
+								if buildPreview(origRig) and mySeq == selectSeq then
+									playPreviewAsset(selectedId)
+								end
+							end
+						end
+					end
+				end
+			end
+		end)
 	end
 
 	-- ---------- Scanning ----------
-	local function collect(out, seen, inst, name)
+	local render   -- forward declared so async scanGame can refresh the list live
+
+	local ANIM_WORD_LIST = {
+		"anim", "emote", "dance", "idle", "walk", "run", "jump", "fall", "climb", "swim",
+		"pose", "attack", "swing", "slash", "punch", "kick", "wave", "sit", "crouch", "sprint",
+		"dash", "roll", "combo", "action", "rig", "track", "keyframe", "stun", "hit", "block",
+		"parry", "equip", "reload", "shoot", "cast", "dodge", "taunt", "laugh", "cheer", "point",
+		"sleep", "fly", "glide", "slide", "vault", "grab", "throw", "finisher", "ult", "cutscene",
+		"move", "m1", "m2", "ability", "skill", "death", "spawn", "victory", "defeat",
+	}
+	local NON_ANIM_LIST = {
+		"sound", "audio", "music", "sfx", "image", "texture", "decal", "mesh", "shirt", "pants",
+		"face", "icon", "sky", "font", "video", "thumbnail", "http://", "rbxasset://textures",
+		"soundid", "textureid", "meshid", "imageid", "bg", "cursor",
+	}
+	local function hasKeyword(s, list)
+		local l = s:lower()
+		for _, w in ipairs(list) do
+			if l:find(w, 1, true) then return true end
+		end
+		return false
+	end
+	local function isGenericName(n)
+		local l = tostring(n or ""):lower()
+		return l == "" or l == "animation" or l == "nil / animation" or l:find("/ animation$", 1) ~= nil
+	end
+	local function addFound(out, seen, id, name, source, rigHint, extraObj)
+		local num = longestDigits(id)
+		if num == "" or #num < 4 then return false end
+		if rigHint and (rigHint == "R15" or rigHint == "R6") and not rigCache[num] then
+			rigCache[num] = rigHint
+		end
+		local existing = seen[num]
+		if existing then
+			if isGenericName(existing.name) and not isGenericName(name) then
+				existing.name = name
+			end
+			if (not existing.rig or existing.rig == "?") and (rigHint == "R15" or rigHint == "R6") then
+				existing.rig = rigHint
+			end
+			return false
+		end
+		local parts = {}
+		if source and source ~= "" then parts[#parts + 1] = source end
+		if rigHint and (rigHint == "R15" or rigHint == "R6") then parts[#parts + 1] = rigHint end
+		local item = {
+			name = name,
+			id = num,
+			source = source,
+			rig = (rigHint == "R15" or rigHint == "R6") and rigHint or rigCache[num],
+			extra = table.concat(parts, " · "),
+		}
+		if extraObj then for k, v in pairs(extraObj) do item[k] = v end end
+		seen[num] = item
+		out[#out + 1] = item
+		return true
+	end
+
+	local function collect(out, seen, inst, name, source)
 		if inst:IsA("Animation") then
-			local num = longestDigits(inst.AnimationId)
-			if num ~= "" and not seen[num] then
-				seen[num] = true
-				out[#out + 1] = { name = name, id = num }
+			local rHint
+			local full = inst:GetFullName():lower()
+			if full:find("r6", 1, true) and not full:find("r15", 1, true) then rHint = "R6"
+			elseif full:find("r15", 1, true) and not full:find("r6", 1, true) then rHint = "R15" end
+			addFound(out, seen, inst.AnimationId, name, source or "Anim", rHint)
+		elseif inst:IsA("StringValue") then
+			local v = inst.Value
+			if type(v) == "string" and #v > 8 then
+				local aid = v:match("rbxassetid://(%d+)") or v:match("asset/%?id=(%d+)")
+				if aid and not hasKeyword(inst.Name .. " " .. v, NON_ANIM_LIST) and (hasKeyword(inst:GetFullName(), ANIM_WORD_LIST)) then
+					addFound(out, seen, aid, name, source or "Value")
+				end
+			end
+		elseif (inst:IsA("NumberValue") or inst:IsA("IntValue")) and inst.Value >= 100000 then
+			if hasKeyword(inst.Name, ANIM_WORD_LIST) and not hasKeyword(inst.Name, NON_ANIM_LIST) then
+				addFound(out, seen, tostring(math.floor(inst.Value)), name, source or "Value")
+			end
+		end
+		local okA, attrs = pcall(function() return inst:GetAttributes() end)
+		if okA and type(attrs) == "table" then
+			for ak, av in pairs(attrs) do
+				if type(av) == "string" then
+					local aid = av:match("rbxassetid://(%d+)") or av:match("asset/%?id=(%d+)")
+					if aid and not hasKeyword(ak .. " " .. av, NON_ANIM_LIST) and hasKeyword(ak .. " " .. inst.Name, ANIM_WORD_LIST) then
+						addFound(out, seen, aid, inst.Name .. " [" .. ak .. "]", source or "Attr")
+					end
+				elseif type(av) == "number" and av >= 100000 and hasKeyword(ak, ANIM_WORD_LIST) and not hasKeyword(ak, NON_ANIM_LIST) then
+					addFound(out, seen, tostring(math.floor(av)), inst.Name .. " [" .. ak .. "]", source or "Attr")
+				end
+			end
+		end
+	end
+
+	local function collectRigPlaying(out, seen, rigModel, prefix)
+		if not rigModel then return end
+		local rType = rigTypeOf(rigModel)
+		for _, a in ipairs(rigModel:GetDescendants()) do
+			if a:IsA("Animator") then
+				local okT, tracks = pcall(function() return a:GetPlayingAnimationTracks() end)
+				if okT and tracks then
+					for _, at in ipairs(tracks) do
+						local anim = at.Animation
+						local num = anim and longestDigits(anim.AnimationId) or ""
+						if num ~= "" and at ~= testTrack and at ~= previewTrack then
+							local nm = (anim.Name ~= "Animation" and anim.Name) or (at.Name ~= "Animation" and at.Name) or (rigModel.Name .. " track")
+							addFound(out, seen, num, (prefix and (prefix .. " / ") or "") .. nm, "Playing", rType)
+						end
+					end
+				end
 			end
 		end
 	end
@@ -2195,40 +3168,190 @@ local function buildInspector()
 		mine, scannedMine = {}, true
 		local ch, seen = character(), {}
 		if not ch then return end
+		local rType = rigTypeOf(ch)
 		for _, d in ipairs(ch:GetDescendants()) do
-			local parent = d.Parent
-			local name = (parent and parent:IsA("StringValue")) and (parent.Name .. " / " .. d.Name) or d.Name
-			collect(mine, seen, d, name)
+			if d:IsA("Animation") then
+				local parent = d.Parent
+				local name = (parent and parent:IsA("StringValue")) and (parent.Name .. " / " .. d.Name) or d.Name
+				addFound(mine, seen, d.AnimationId, name, "Char", rType)
+			end
 		end
 	end
 
+	local function scanScriptSource(out, seen, src, labelName)
+		local added = 0
+		local scriptIsAnim = hasKeyword(labelName, ANIM_WORD_LIST)
+		for line in src:gmatch("[^\r\n]+") do
+			if #line < 400 and not hasKeyword(line, NON_ANIM_LIST) then
+				local lineHasAnim = scriptIsAnim or hasKeyword(line, ANIM_WORD_LIST) or line:find("LoadAnimation", 1, true) or line:find("AnimationId", 1, true)
+				local keyName = line:match("[%[\"']?([%w_ ]+)[\"'%]]?%s*=")
+				local entryName = (keyName and #keyName >= 2 and #keyName <= 28) and (labelName .. " / " .. keyName:gsub("^%s+", ""):gsub("%s+$", "")) or labelName
+				if lineHasAnim then
+					for aid in line:gmatch("rbxassetid://(%d+)") do
+						if addFound(out, seen, aid, entryName, "Script") then added += 1 end
+					end
+					for aid in line:gmatch("asset/%?id=(%d+)") do
+						if addFound(out, seen, aid, entryName, "Script") then added += 1 end
+					end
+					local bareAnim = line:match("AnimationId%s*=%s*[\"'](%d%d%d%d%d+)[\"']")
+					if bareAnim and addFound(out, seen, bareAnim, entryName, "Script") then added += 1 end
+					if scriptIsAnim then
+						local bareTbl, tblNum = line:match("[%[\"']?([%a_][%w_ ]*)[\"'%]]?%s*=%s*[\"']?(%d%d%d%d%d%d+)[\"']?")
+						if bareTbl and tblNum and #tblNum <= 15 then
+							if addFound(out, seen, tblNum, labelName .. " / " .. bareTbl:gsub("%s+$", ""), "Script") then added += 1 end
+						end
+					end
+				end
+			end
+		end
+		return added
+	end
+
 	local function scanGame()
-		found, scannedGame = {}, true
-		local seen, roots = {}, { game:GetService("ReplicatedStorage"), WS }
+		scanSeq += 1
+		local myScan = scanSeq
+		found, scannedGame, scanningGame = {}, true, true
+		scanStatusText = "Scanning..."
+		refreshBtn.Text = "..."
+		local seen, kfsList = {}, {}
+		local serviceNames = { "ReplicatedStorage", "Workspace", "StarterPack", "StarterGui", "StarterPlayer", "Lighting", "SoundService", "Teams" }
+		local roots = {}
+		for _, sn in ipairs(serviceNames) do
+			local okS, svc = pcall(function() return game:GetService(sn) end)
+			if okS and svc then roots[#roots + 1] = svc end
+		end
 		for _, n in ipairs({ "Backpack", "PlayerScripts", "PlayerGui" }) do
 			local r = lp and lp:FindFirstChild(n)
 			if r then roots[#roots + 1] = r end
 		end
+
+		-- Phase 1 (instant): instances, values, attributes, playing tracks across Workspace, nil descendants, KeyframeSequences
 		for _, root in ipairs(roots) do
-			for _, d in ipairs(root:GetDescendants()) do
-				collect(found, seen, d, (d.Parent and d.Parent.Name or "Game") .. " / " .. d.Name)
+			local okD, desc = pcall(function() return root:GetDescendants() end)
+			if okD and desc then
+				for _, d in ipairs(desc) do
+					local pName = (d.Parent and d.Parent.Name) or root.Name
+					if d:IsA("KeyframeSequence") and d ~= WS:FindFirstChild("Sequence") then
+						local rHint = rigOfClip(d)
+						local dur = 0
+						for _, kf in ipairs(d:GetChildren()) do
+							if kf:IsA("Keyframe") and kf.Time > dur then dur = kf.Time end
+						end
+						kfsList[#kfsList + 1] = {
+							name = pName .. " / " .. d.Name,
+							id = "",
+							source = "KFS",
+							rig = rHint,
+							dur = dur,
+							extra = "KFS" .. (rHint and (" · " .. rHint) or "") .. (dur > 0 and string.format(" · %.1fs", dur) or ""),
+							kfs = d,
+						}
+					else
+						collect(found, seen, d, pName .. " / " .. d.Name)
+					end
+				end
 			end
 		end
-		if getnilinstances then
-			for _, d in ipairs(getnilinstances()) do collect(found, seen, d, "[Nil] " .. d.Name) end
+		-- Playing tracks from ALL rigs/NPCs/other players in Workspace
+		for _, ch in ipairs(WS:GetChildren()) do
+			if ch.Name ~= "CurlyPreviewSkinNPC" and ch:FindFirstChildWhichIsA("Animator", true) then
+				collectRigPlaying(found, seen, ch, ch.Name)
+			end
 		end
-		log("Inspector: " .. #found .. " animation(s) found in the game", "info")
+		-- Nil instances recursively (often hides game Animation objects)
+		if getnilinstances then
+			local okN, nils = pcall(getnilinstances)
+			if okN and type(nils) == "table" then
+				for _, root in ipairs(nils) do
+					collect(found, seen, root, "[Nil] " .. root.Name, "Nil")
+					local okND, ndesc = pcall(function() return root:GetDescendants() end)
+					if okND and ndesc then
+						for _, d in ipairs(ndesc) do
+							collect(found, seen, d, "[Nil] " .. (d.Parent and d.Parent.Name or "") .. " / " .. d.Name, "Nil")
+						end
+					end
+				end
+			end
+		end
+		for _, k in ipairs(kfsList) do found[#found + 1] = k end
+		local baseCount = #found
+		log("Inspector: " .. baseCount .. " animation(s) from instances/tracks/nil", "info")
+
+		-- Phase 2 (async): scan decompiled scripts for hardcoded game animation IDs
+		if not decompile then
+			scanningGame = false
+			scanStatusText = ""
+			if refreshBtn.Parent then refreshBtn.Text = "Refresh" end
+			return
+		end
+		task.spawn(function()
+			local scripts, seenScr = {}, {}
+			local function pushScript(scr)
+				if seenScr[scr] then return end
+				if scr:IsA("LocalScript") or scr:IsA("ModuleScript") then
+					seenScr[scr] = true
+					scripts[#scripts + 1] = scr
+				end
+			end
+			for _, root in ipairs(roots) do
+				local okS, sdesc = pcall(function() return root:GetDescendants() end)
+				if okS and sdesc then
+					for _, d in ipairs(sdesc) do pushScript(d) end
+				end
+			end
+			if getloadedmodules then
+				local okM, mods = pcall(getloadedmodules)
+				if okM and type(mods) == "table" then
+					for _, m in ipairs(mods) do pushScript(m) end
+				end
+			end
+			-- Prioritize scripts whose names look animation-related
+			table.sort(scripts, function(a, b)
+				local aa = hasKeyword(a.Name, ANIM_WORD_LIST)
+				local bb = hasKeyword(b.Name, ANIM_WORD_LIST)
+				if aa ~= bb then return aa end
+				return a.Name < b.Name
+			end)
+			local tStart, lastRender, scanned, addedFromScripts = os.clock(), 0, 0, 0
+			local limit = math.min(#scripts, 450)
+			for i = 1, limit do
+				if myScan ~= scanSeq then return end
+				if os.clock() - tStart > 18 then break end
+				local scr = scripts[i]
+				scanned += 1
+				if scanned % 4 == 0 then
+					scanStatusText = string.format("Scanning scripts %d/%d (%d found)", scanned, limit, #found)
+					task.wait()
+				end
+				local okD, src = pcall(decompile, scr)
+				if okD and type(src) == "string" and #src > 10 and #src < 250000 then
+					local added = scanScriptSource(found, seen, src, scr.Name)
+					if added > 0 then
+						addedFromScripts += added
+						if ibody.Visible and tab == "Game" and render and os.clock() - lastRender > 0.6 then lastRender = os.clock(); render() end
+					end
+				end
+			end
+			if myScan ~= scanSeq then return end
+			scanningGame = false
+			scanStatusText = ""
+			if refreshBtn.Parent then refreshBtn.Text = "Refresh" end
+			if ibody.Visible and tab == "Game" and render then render() end
+			log(string.format("Inspector: deep scan finished (%d scripts, +%d from scripts, %d total)", scanned, addedFromScripts, #found), "ok")
+		end)
 	end
 
 	local function playing()
 		local out, a = {}, animatorOf(character())
 		if not a then return out end
+		local rType = rigTypeOf(character())
 		for _, at in ipairs(a:GetPlayingAnimationTracks()) do
 			local anim = at.Animation
 			local num = anim and longestDigits(anim.AnimationId) or ""
 			if num ~= "" and at ~= testTrack then
 				local name = anim.Name ~= "Animation" and anim.Name or at.Name
-				out[#out + 1] = { name = name, id = num, extra = at.Priority.Name }
+				rigCache[num] = rType
+				out[#out + 1] = { name = name, id = num, rig = rType, source = "Playing", extra = at.Priority.Name .. " · " .. rType }
 			end
 		end
 		return out
@@ -2236,13 +3359,27 @@ local function buildInspector()
 
 	-- ---------- List ----------
 	local rows = {}
-	local function render()
+	local function scanLib()
+		libItems, scannedLib = v27.scanSavedFiles(), true
+		for _, item in ipairs(libItems) do
+			local parts = {}
+			if item.fav then parts[#parts + 1] = "Fav" end
+			if item.saved then parts[#parts + 1] = "Saved" end
+			if item.rig and item.rig ~= "?" then parts[#parts + 1] = item.rig end
+			if item.dur and item.dur > 0 then parts[#parts + 1] = string.format("%.1fs", item.dur) end
+			if item.loop then parts[#parts + 1] = "Loop" end
+			item.extra = table.concat(parts, " · ")
+		end
+	end
+
+	render = function()
 		for _, r in ipairs(rows) do r:Destroy() end
 		rows = {}
-		local items = (tab == "Playing" and playing()) or (tab == "Character" and mine) or found
+		local items = (tab == "Playing" and playing()) or (tab == "Character" and mine) or (tab == "Library" and libItems) or found
 		local q, shown = search.Text:lower(), 0
 		for _, item in ipairs(items) do
-			if q == "" or item.name:lower():find(q, 1, true) or item.id:find(q, 1, true) then
+			local hay = (item.name .. " " .. item.id .. " " .. (item.extra or "")):lower()
+			if q == "" or hay:find(q, 1, true) then
 				shown += 1
 				if shown > 200 then break end   -- keeps big games from freezing; search narrows it down
 				local row = new("TextButton", {
@@ -2250,22 +3387,39 @@ local function buildInspector()
 					BorderSizePixel = 0, LayoutOrder = shown,
 				}, listFrame)
 				round(row, 8)
-				label(row, item.name, 11, COLORS.text, Enum.Font.GothamBold, {
+				local titlePrefix = (tab == "Library" and item.fav) and "★ " or ""
+				label(row, titlePrefix .. item.name, 11, COLORS.text, Enum.Font.GothamBold, {
 					Position = UDim2.new(0, 8, 0, 4), Size = UDim2.new(1, -16, 0, 15), TextTruncate = Enum.TextTruncate.AtEnd,
 				})
-				label(row, item.id .. (item.extra and ("  |  " .. item.extra) or ""), 9, COLORS.muted, Enum.Font.Code, {
+				local idText = (item.id ~= "" and item.id) or "Local KFS"
+				label(row, idText .. (item.extra and item.extra ~= "" and ("  |  " .. item.extra) or ""), 9, COLORS.muted, Enum.Font.Code, {
 					Position = UDim2.new(0, 8, 0, 21), Size = UDim2.new(1, -16, 0, 12), TextTruncate = Enum.TextTruncate.AtEnd,
 				})
 				-- not stored in conns: the connection dies with the row
-				row.MouseButton1Click:Connect(function() select(item.name, item.id) end)
+				row.MouseButton1Click:Connect(function() select(item.name, item.id, item) end)
 				rows[#rows + 1] = row
 			end
 		end
+		if tab == "Game" and scanningGame and scanStatusText ~= "" then
+			local st = label(listFrame, scanStatusText, 9, COLORS.accentA, Enum.Font.GothamMedium, {
+				Size = UDim2.new(1, -4, 0, 16), LayoutOrder = 0,
+			})
+			rows[#rows + 1] = st
+		end
+		if shown > 200 then
+			local more = label(listFrame, "Showing first 200 — use Search to filter more results.", 9, COLORS.muted, Enum.Font.Gotham, {
+				Size = UDim2.new(1, -4, 0, 20), LayoutOrder = 999,
+			})
+			rows[#rows + 1] = more
+		end
 		if shown == 0 then
-			local empty = label(listFrame, "Nothing here. Try Refresh or another tab.", 10, COLORS.muted, Enum.Font.Gotham, {
+			local msg = (tab == "Library") and "No saved files or favorites yet. Export, Record or star an ID."
+				or (tab == "Game" and scanningGame) and "Scanning game animations..."
+				or "Nothing here. Try Refresh or another tab."
+			local empty = label(listFrame, msg, 10, COLORS.muted, Enum.Font.Gotham, {
 				Size = UDim2.new(1, -4, 0, 34), TextWrapped = true,
 			})
-			rows[1] = empty
+			rows[#rows + 1] = empty
 		end
 	end
 
@@ -2280,8 +3434,12 @@ local function buildInspector()
 
 	local function setTab(name)
 		tab = name
+		local isLib = (name == "Library")
+		libBar.Visible = isLib
+		listFrame.Size = isLib and UDim2.new(1, 0, 1, -130) or UDim2.new(1, 0, 1, -68)
 		if name == "Character" and not scannedMine then scanMine() end
 		if name == "Game" and not scannedGame then scanGame() end
+		if name == "Library" then scanLib(); refreshLibBar() end
 		listFrame.CanvasPosition = Vector2.new()
 		paintTabs()
 		render()
@@ -2292,9 +3450,98 @@ local function buildInspector()
 		track(b.MouseButton1Click:Connect(function() setTab(name) end))
 	end
 	track(search:GetPropertyChangedSignal("Text"):Connect(render))
-	track(refreshBtn.MouseButton1Click:Connect(function()
-		buildPreview(); scanMine(); scanGame(); render()
+	track(rigBadge.MouseButton1Click:Connect(function()
+		local orderModes = { AUTO = "R15", R15 = "R6", R6 = "AUTO" }
+		previewRigMode = orderModes[previewRigMode] or "AUTO"
+		local target = (previewRigMode ~= "AUTO") and previewRigMode
+			or (selectedItem and (rigCache[longestDigits(selectedId)] or selectedItem.rig))
+			or currentPreviewRig or "R15"
+		if target ~= "R15" and target ~= "R6" then target = "R15" end
+		updateRigBadge(target)
+		task.spawn(function()
+			if buildPreview(target) and selectedId ~= "" then
+				local digits = longestDigits(selectedId)
+				if selectedItem and selectedItem.saved then
+					local samples, meta = loadFromLibrary(digits)
+					if samples and #samples > 0 then
+						playPreviewSamples(samples, (meta and meta.sourceRig) or target)
+						return
+					end
+				end
+				if not (selectedItem and selectedItem.saved and #digits < 5) then
+					playPreviewAsset(selectedId)
+				end
+			end
+		end)
 	end))
+	track(refreshBtn.MouseButton1Click:Connect(function()
+		if cachedSkinDesc then pcall(function() cachedSkinDesc:Destroy() end); cachedSkinDesc = nil end
+		if tab == "Game" then
+			scanGame()
+		elseif tab == "Character" then
+			scanMine()
+		elseif tab == "Library" then
+			scanLib()
+		else
+			scanMine(); scanLib()
+		end
+		render()
+		task.spawn(function()
+			if buildPreview(currentPreviewRig or detectTargetRig(), true) and selectedId ~= "" then
+				local digits = longestDigits(selectedId)
+				if selectedItem and selectedItem.saved then
+					local samples, meta = loadFromLibrary(digits)
+					if samples and #samples > 0 then
+						playPreviewSamples(samples, (meta and meta.sourceRig) or currentPreviewRig)
+						return
+					end
+				end
+				if not (selectedItem and selectedItem.saved and #digits < 5) then
+					playPreviewAsset(selectedId)
+				end
+			end
+		end)
+	end))
+	track(renameBtn.MouseButton1Click:Connect(function()
+		local digits = longestDigits(selectedId)
+		if digits == "" then nameLbl.Text = "Select an item first"; return end
+		local newName = renameBox.Text
+		v27.setName(digits, newName)
+		nameLbl.Text = v27.displayName(digits)
+		scanLib(); render(); refreshLibBar()
+	end))
+	track(libFavBtn.MouseButton1Click:Connect(function()
+		local digits = longestDigits(selectedId)
+		if digits == "" then nameLbl.Text = "Select an item first"; return end
+		v27.toggleFavorite(digits, v27.displayName(digits), selectedItem and selectedItem.rig or "?")
+		scanLib(); render(); refreshLibBar()
+	end))
+	track(libDelBtn.MouseButton1Click:Connect(function()
+		local digits = longestDigits(selectedId)
+		if digits == "" then nameLbl.Text = "Select an item first"; return end
+		if delArmedId ~= digits or os.clock() - delArmedAt > 3 then
+			delArmedId, delArmedAt = digits, os.clock()
+			libDelBtn.Text = "Sure?"
+			return
+		end
+		delArmedId = nil
+		libDelBtn.Text = "Delete"
+		local fpath = libFile(digits)
+		local removedFile = false
+		if delfile and isfile and isfile(fpath) then
+			removedFile = pcall(delfile, fpath)
+		elseif delfile and selectedItem and selectedItem.path then
+			removedFile = pcall(delfile, selectedItem.path)
+		end
+		if v27.isFavorite(digits) then v27.toggleFavorite(digits) end
+		selectedId, selectedItem = "", nil
+		nameLbl.Text = removedFile and "Deleted from Library" or "Removed from Favorites"
+		idLbl.Text = "ID: -"
+		scanLib(); render(); refreshLibBar()
+	end))
+	table.insert(v27.onChange, function()
+		if ibody.Visible and tab == "Library" then scanLib(); render(); refreshLibBar() end
+	end)
 
 	track(speedBtn.MouseButton1Click:Connect(function()
 		speedIdx = speedIdx % #speeds + 1
@@ -2305,6 +3552,7 @@ local function buildInspector()
 	end))
 
 	local function sendToImporter(run)
+		if selectedItem and selectedItem.kfs then nameLbl.Text = "KFS is local — preview only"; return end
 		if selectedId == "" then nameLbl.Text = "Select an animation first"; return end
 		if busy then nameLbl.Text = "Importer is busy, wait"; return end
 		stopTest()
@@ -2323,14 +3571,14 @@ local function buildInspector()
 		if testTrack then stopTest(); return end
 		local a = animatorOf(character())
 		if selectedId == "" or not a then return end
-		local at = loadOn(a, selectedId)
+		local at, anim = loadOn(a, selectedId)
 		if not at then return end
-		testTrack = at
+		testTrack, testAnim = at, anim
 		at.Priority = Enum.AnimationPriority.Action4
 		at:Play()
 		at:AdjustSpeed(speeds[speedIdx])
 		testBtn.Text = "Stop test"
-		at.Stopped:Connect(function()
+		testStoppedConn = at.Stopped:Connect(function()
 			if testTrack == at then stopTest() end
 		end)
 	end))
@@ -2341,7 +3589,7 @@ local function buildInspector()
 		if original == "Copied!" or original == "Not supported" then return end
 		local ok = pcall(function() setclipboard(text) end)
 		btn.Text = ok and "Copied!" or "Not supported"
-		task.delay(1, function() btn.Text = original end)
+		task.delay(1, function() if btn.Parent then btn.Text = original end end)
 	end
 	track(copyNum.MouseButton1Click:Connect(function() copy(copyNum, longestDigits(selectedId)) end))
 	track(copyFull.MouseButton1Click:Connect(function() copy(copyFull, selectedId) end))
@@ -2397,10 +3645,8 @@ local function buildInspector()
 			task.wait(1)
 			stopTest()
 			scannedMine = false
-			destroyPreview()
-			if ibody.Visible then
-				buildPreview()
-				if tab == "Character" then scanMine() end
+			if ibody.Visible and tab == "Character" then
+				scanMine()
 				render()
 			end
 		end))
@@ -2408,12 +3654,17 @@ local function buildInspector()
 
 	track(inspBtn.MouseButton1Click:Connect(function()
 		goPage("inspector")
-		if not model then buildPreview() end
 		setTab(tab)
+		if not model then
+			task.spawn(function() buildPreview(detectTargetRig()) end)
+		end
 	end))
 	paintTabs()
 end
 buildInspector()
 
-log("Curly's Game Creator Animations Importer ready.", "ok")
+log("Curly's Game Creator Animations Importer v27 ready.", "ok")
+if v27.profileLoaded then
+	log("Loaded saved game profile for PlaceId " .. v27.placeKey .. ".", "ok")
+end
 log("Save/load with the game's own Finish and Load buttons.", "info")
