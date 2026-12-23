@@ -1690,7 +1690,7 @@ label(header, "▶", 11, Color3.new(1, 1, 1), Enum.Font.GothamBold, {
 label(header, "Curly's Game Creator", 13, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 42, 0, 5), Size = UDim2.new(1, -170, 0, 17),
 })
-local subtitle = label(header, "Animations Importer v29", 10, COLORS.muted, Enum.Font.GothamMedium, {
+local subtitle = label(header, "Animations Importer v30", 10, COLORS.muted, Enum.Font.GothamMedium, {
 	Position = UDim2.new(0, 42, 0, 21), Size = UDim2.new(1, -170, 0, 13),
 })
 local closeBtn = button(header, "X", Color3.fromRGB(190, 70, 80), UDim2.fromOffset(26, 26), nil, 12)
@@ -2263,7 +2263,7 @@ do
 	title("ANIMATION INSPECTOR")
 	text("Find animation IDs without leaving the game. Main screen > Animation Inspector.\nPlaying: what your character is playing right now (play an emote and it shows up).\nCharacter: animations stored in your character (walk, idle, jump...).\nGame: animations found in the place. Press Refresh to scan again.\nLibrary: your saved exports/recordings (CurlyAnim_*.json) and favorites. Rename, delete, favorite or import them in one tap.\nTap a row to preview it. Drag the preview to rotate, use - and + to zoom.\nImport: brings it into the editor right away. Export to file: saves it in your CurlyAnimations folder.\nTest on me: plays it on your character; press again to stop. Speed only affects the preview and the test.")
 	title("COMMUNITY STORE")
-	text("Main screen > Community Store. Type in the search box to find animations by name or author.\nTap one to preview it: only that one is downloaded. Import or Export to file saves it to your Library.\nPublish: press + Publish animation, write a name, your author name and the ID. Keyframes are uploaded too, so private animations can be previewed. If one can't be read here, export it to file first in the game where it works.\nTip: select an animation in Library first and the form fills itself in.\nRefresh reloads the list. Only publish animations that are yours or that you may share. Published entries can't be edited or deleted from here.")
+	text("Main screen > Community Store. Type in the search box to find animations by name or author.\nTap one to preview it: only that one is downloaded. Import or Export to file saves it to your Library.\nPublish: press + Publish animation, write a name, your author name and the ID. Keyframes are uploaded too, so private animations can be previewed. If one can't be read here, export it to file first in the game where it works.\nTip: select an animation in Library first and the form fills itself in.\nRefresh reloads the list. Only publish animations that are yours or that you may share. My uploads shows what you published: tap one, then Edit or Delete. Ownership is stored in CurlyAnimImporter_account.json: don't delete or share that file.")
 	title("WHERE TO USE IT")
 	text("Emote or dance: any animation, Loop On or Off.\nWalk or idle: keep Loop On. The game saves it as a Loop, which is what walk and idle need.\nOne-shot action (wave, punch): turn Loop Off, so it saves as a Single.")
 	title("ID BOX")
@@ -2319,7 +2319,7 @@ resizeCard()
 goPage = function(p)
 	page = p
 	pageBtn.Text = (p == "main") and "Settings" or "Back"
-	subtitle.Text = (p == "main" and "Animations Importer v29") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
+	subtitle.Text = (p == "main" and "Animations Importer v30") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
 	resizeCard()
 end
 track(pageBtn.MouseButton1Click:Connect(function()
@@ -2586,6 +2586,16 @@ local function buildInspector()
 	local STORE_URL = "https://anim-store-default-rtdb.firebaseio.com"
 	local shop, shopState = {}, "idle"
 	local downloaded, lastPublish = {}, -100
+	local API_KEY = "PEGA_TU_API_KEY_AQUI"   -- Firebase > Project settings > Web API Key
+	local ACCOUNT_FILE = "CurlyAnimImporter_account.json"   -- proves your uploads are yours: don't delete or share it
+	local account, idToken, tokenUntil = nil, nil, 0
+	local storeView, editing = "All", nil
+	pcall(function()
+		if isfile and isfile(ACCOUNT_FILE) then
+			local saved = HttpService:JSONDecode(readfile(ACCOUNT_FILE))
+			if type(saved.refresh) == "string" and type(saved.uid) == "string" then account = saved end
+		end
+	end)
 
 	local function character() return lp and lp.Character end
 	local function animatorOf(ch)
@@ -2678,6 +2688,16 @@ local function buildInspector()
 	publishBtn.Position = UDim2.new(0, 0, 1, -28)
 	publishBtn.Visible = false
 
+	local allBtn = button(left, "All", COLORS.accentA, UDim2.new(0.5, -3, 0, 26), nil, 10)
+	allBtn.Position = UDim2.new(0, 0, 0, 68)
+	local myBtn = button(left, "My uploads", COLORS.field, UDim2.new(0.5, -3, 0, 26), nil, 10)
+	myBtn.Position = UDim2.new(0.5, 3, 0, 68)
+	local editBtn = button(left, "Edit", COLORS.field, UDim2.new(0.5, -3, 0, 28), nil, 10)
+	editBtn.Position = UDim2.new(0, 0, 1, -28)
+	local removeBtn = button(left, "Delete", Color3.fromRGB(130, 52, 62), UDim2.new(0.5, -3, 0, 28), nil, 10)
+	removeBtn.Position = UDim2.new(0.5, 3, 1, -28)
+	allBtn.Visible, myBtn.Visible, editBtn.Visible, removeBtn.Visible = false, false, false, false
+
 	-- Publish form (replaces both columns while open)
 	local form = new("Frame", { Position = UDim2.new(0, 12, 0, 4), Size = UDim2.new(1, -24, 1, -14), BackgroundTransparency = 1, Visible = false }, ibody)
 	local function formBox(y, hint)
@@ -2689,7 +2709,7 @@ local function buildInspector()
 		round(t, 8)
 		return t
 	end
-	label(form, "PUBLISH TO THE STORE", 11, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(1, 0, 0, 16) })
+	local formTitle = label(form, "PUBLISH TO THE STORE", 11, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(1, 0, 0, 16) })
 	local pubName = formBox(22, "Animation name (max 40)")
 	local pubAuthor = formBox(62, "Your name (max 30)")
 	local pubId = formBox(102, "Animation ID or recording number")
@@ -3009,7 +3029,8 @@ local function buildInspector()
 						local author = tostring(v.author)
 						out[#out + 1] = {
 							key = key, name = v.name, id = longestDigits(v.animId), store = true,
-							hasData = v.hasData == true,
+							hasData = v.hasData == true, author = author,
+							owner = type(v.owner) == "string" and v.owner or "", rev = tonumber(v.rev) or 0,
 							extra = "by " .. author .. (v.hasData == true and " · Preview" or ""),
 						}
 					end
@@ -3073,7 +3094,7 @@ local function buildInspector()
 	local function fetchRecording(item)
 		if item.samples then return true end
 		local safeKey = tostring(item.key):gsub("[^%w%-_]", "")
-		local cache = LIB_DIR .. "CurlyStore_" .. safeKey .. ".json"
+		local cache = LIB_DIR .. "CurlyStore_" .. safeKey .. "_" .. tostring(item.rev) .. ".json"
 		if isfile and readfile then
 			pcall(function()
 				if isfile(cache) then item.samples, item.meta = unpackRecording(readfile(cache)) end
@@ -3089,7 +3110,8 @@ local function buildInspector()
 
 	-- Saves a shared recording into the Library and returns its local number
 	local function keepRecording(item)
-		if downloaded[item.key] then return downloaded[item.key] end
+		local mark = item.key .. "_" .. tostring(item.rev)
+		if downloaded[mark] then return downloaded[mark] end
 		if not fetchRecording(item) then return nil end
 		-- Real asset IDs keep their number; recordings take the next free one
 		local n = item.id
@@ -3100,52 +3122,52 @@ local function buildInspector()
 		if not (isfile and isfile(libFile(n))) then
 			if not saveToLibrary(tostring(n), item.samples, item.meta) then return nil end
 		end
-		downloaded[item.key] = tostring(n)
+		downloaded[mark] = tostring(n)
 		v27.setName(n, item.name)
-		return downloaded[item.key]
+		return downloaded[mark]
 	end
 
-	local function publish()
-		local name = pubName.Text:match("^%s*(.-)%s*$")
-		local author = pubAuthor.Text:match("^%s*(.-)%s*$")
-		local digits = longestDigits(pubId.Text)
-		if author == "" then author = "Anon" end
-		if name == "" or #name > 40 then return false, "Write a name (max 40 characters)." end
-		if #author > 30 then return false, "Author name is too long (max 30)." end
-		if digits == "" or #digits > 20 then return false, "Write a valid ID." end
-		if not httpRequest then return false, "This executor can't send requests, so it can't publish." end
-		if os.clock() - lastPublish < 30 then return false, "Wait a few seconds before publishing again." end
+	-- Anonymous Firebase account: only its owner can edit or delete an upload
+	local function authRequest(url, contentType, body)
+		local ok, res = withTimeout(15, function()
+			return httpRequest({ Url = url, Method = "POST", Headers = { ["Content-Type"] = contentType }, Body = body })
+		end)
+		if not ok or type(res) ~= "table" or res.StatusCode ~= 200 then return nil end
+		local decoded, value = pcall(function() return HttpService:JSONDecode(res.Body) end)
+		return decoded and value or nil
+	end
 
-		-- Keyframes always travel with the entry, so private animations can be previewed by everyone
-		local samples, meta = loadFromLibrary(digits)
-		if not samples then
-			if #digits < 6 then return false, "There is no recording with that number." end
-			if busy then return false, "Importer is busy, wait." end
-			busy, cancelFlag = true, false
-			local read, a, b = pcall(fetchSamples, "rbxassetid://" .. digits)
-			busy = false
-			if read then samples, meta = a, b end
-			if not samples then
-				return false, "Couldn't read it here. Open the game where it works, export it to file, then publish."
-			end
+	local function signIn()
+		if idToken and os.clock() < tokenUntil then return idToken end
+		if not httpRequest then return nil, "This executor can't send requests." end
+		if API_KEY:find("PEGA_", 1, true) then return nil, "The Firebase API key is missing in the script." end
+		local refresh, uid
+		if account then
+			local v = authRequest("https://securetoken.googleapis.com/v1/token?key=" .. API_KEY,
+				"application/x-www-form-urlencoded",
+				"grant_type=refresh_token&refresh_token=" .. HttpService:UrlEncode(account.refresh))
+			-- never create a second account over an existing one: the old uploads would be lost
+			if not v or not v.id_token then return nil, "Couldn't sign in. Try again." end
+			idToken, refresh, uid = v.id_token, v.refresh_token, v.user_id
+		else
+			local v = authRequest("https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=" .. API_KEY,
+				"application/json", '{"returnSecureToken":true}')
+			if not v or not v.idToken then return nil, "Couldn't sign in. Is Anonymous sign-in enabled?" end
+			idToken, refresh, uid = v.idToken, v.refreshToken, v.localId
 		end
-		local packed
-		for _, limit in ipairs({ 120, 90, 60 }) do
-			packed = packRecording(samples, meta)
-			if limit < 120 then packed = packRecording(reduceSamples(samples, limit, nil), meta) end
-			if #packed <= 200000 then break end
-		end
-		if #packed > 200000 then return false, "Animation too big. Use a shorter one." end
+		tokenUntil = os.clock() + 3000
+		account = { refresh = refresh, uid = uid }
+		if writefile then pcall(writefile, ACCOUNT_FILE, HttpService:JSONEncode(account)) end
+		return idToken
+	end
 
-		local key = HttpService:GenerateGUID(false)
-		local payload = {
-			["animations/" .. key] = { name = name, author = author, animId = digits, hasData = true },
-		}
-		payload["data/" .. key] = packed
+	local function sendPatch(body)
+		local token, err = signIn()
+		if not token then return false, err end
 		local ok, res = withTimeout(20, function()
 			return httpRequest({
-				Url = STORE_URL .. "/.json", Method = "PATCH",
-				Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode(payload),
+				Url = STORE_URL .. "/.json?auth=" .. token, Method = "PATCH",
+				Headers = { ["Content-Type"] = "application/json" }, Body = body,
 			})
 		end)
 		if not ok or type(res) ~= "table" then return false, "No response from the database." end
@@ -3153,8 +3175,74 @@ local function buildInspector()
 			log("Store: " .. tostring(res.StatusCode) .. " " .. tostring(res.Body), "warn")
 			return false, "The database rejected it (" .. tostring(res.StatusCode) .. "). Check the rules."
 		end
+		return true
+	end
+
+	local function buildKeyframes(digits)
+		local samples, meta = loadFromLibrary(digits)
+		if not samples then
+			if #digits < 6 then return nil, "There is no recording with that number." end
+			if busy then return nil, "Importer is busy, wait." end
+			busy, cancelFlag = true, false
+			local read, a, b = pcall(fetchSamples, "rbxassetid://" .. digits)
+			busy = false
+			if read then samples, meta = a, b end
+			if not samples then
+				return nil, "Couldn't read it here. Open the game where it works, export it to file, then publish."
+			end
+		end
+		local packed = packRecording(samples, meta)
+		for _, limit in ipairs({ 90, 60 }) do
+			if #packed <= 200000 then break end
+			packed = packRecording(reduceSamples(samples, limit, nil), meta)
+		end
+		if #packed > 200000 then return nil, "Animation too big. Use a shorter one." end
+		return packed
+	end
+
+	local function publish()
+		local target = editing
+		local name = pubName.Text:match("^%s*(.-)%s*$")
+		local author = pubAuthor.Text:match("^%s*(.-)%s*$")
+		local digits = longestDigits(pubId.Text)
+		if author == "" then author = "Anon" end
+		if name == "" or #name > 40 then return false, "Write a name (max 40 characters)." end
+		if #author > 30 then return false, "Author name is too long (max 30)." end
+		if digits == "" or #digits > 20 then return false, "Write a valid ID." end
+		if not target and os.clock() - lastPublish < 30 then return false, "Wait a few seconds before publishing again." end
+		local token, err = signIn()
+		if not token then return false, err end
+
+		local key = target and target.key or HttpService:GenerateGUID(false)
+		local entry = { name = name, author = author, animId = digits, hasData = true, owner = account.uid, rev = 0 }
+		local payload = { ["animations/" .. key] = entry }
+		if target and digits == target.id then
+			-- only the text changed: the uploaded keyframes stay
+			entry.hasData, entry.rev = target.hasData, target.rev
+		else
+			local packed, why = buildKeyframes(digits)
+			if not packed then return false, why end
+			entry.rev = target and (target.rev + 1) or 0
+			payload["data/" .. key] = packed
+		end
+		local ok, why = sendPatch(HttpService:JSONEncode(payload))
+		if not ok then return false, why end
+		if target then return true, "Changes saved!" end
 		lastPublish = os.clock()
 		return true, "Published!"
+	end
+
+	-- JSON is written by hand because JSONEncode can't write null
+	local function removeUpload(item)
+		return sendPatch('{"animations/' .. item.key .. '":null,"data/' .. item.key .. '":null}')
+	end
+
+	local function myUploads()
+		local out = {}
+		for _, item in ipairs(shop) do
+			if account and item.owner == account.uid then out[#out + 1] = item end
+		end
+		return out
 	end
 
 	local function select(name, rawId, itemObj)
@@ -3625,7 +3713,7 @@ local function buildInspector()
 	render = function()
 		for _, r in ipairs(rows) do r:Destroy() end
 		rows = {}
-		local items = (tab == "Playing" and playing()) or (tab == "Character" and mine) or (tab == "Library" and libItems) or (tab == "Store" and shop) or found
+		local items = (tab == "Playing" and playing()) or (tab == "Character" and mine) or (tab == "Library" and libItems) or (tab == "Store" and (storeView == "Mine" and myUploads() or shop)) or found
 		local q, shown = search.Text:lower(), 0
 		for _, item in ipairs(items) do
 			local hay = (item.name .. " " .. item.id .. " " .. (item.extra or "")):lower()
@@ -3667,6 +3755,7 @@ local function buildInspector()
 				or (tab == "Game" and scanningGame) and "Scanning game animations..."
 				or (tab == "Store" and shopState == "loading" and "Loading store...")
 				or (tab == "Store" and shopState == "error" and "Couldn't reach the store. Press Refresh.")
+				or (tab == "Store" and storeView == "Mine" and "You haven't published anything yet.")
 				or "Nothing here. Try Refresh or another tab."
 			local empty = label(listFrame, msg, 10, COLORS.muted, Enum.Font.Gotham, {
 				Size = UDim2.new(1, -4, 0, 34), TextWrapped = true,
@@ -3682,6 +3771,8 @@ local function buildInspector()
 		end
 		importNow.BackgroundColor3 = COLORS.accentA
 		publishBtn.BackgroundColor3, sendBtn.BackgroundColor3 = COLORS.accentA, COLORS.accentA
+		allBtn.BackgroundColor3 = (storeView == "All") and COLORS.accentA or COLORS.field
+		myBtn.BackgroundColor3 = (storeView == "Mine") and COLORS.accentA or COLORS.field
 	end
 	table.insert(accentRefreshers, paintTabs)
 
@@ -3693,9 +3784,14 @@ local function buildInspector()
 		tab = name
 		local isLib = (name == "Library")
 		libBar.Visible = isLib
-		publishBtn.Visible = name == "Store"
+		local inStore = name == "Store"
+		allBtn.Visible, myBtn.Visible = inStore, inStore
+		publishBtn.Visible = inStore and storeView == "All"
+		editBtn.Visible, removeBtn.Visible = inStore and storeView == "Mine", inStore and storeView == "Mine"
+		removeBtn.Text = "Delete"
+		listFrame.Position = UDim2.new(0, 0, 0, inStore and 98 or 68)
 		listFrame.Size = isLib and UDim2.new(1, 0, 1, -130)
-			or (name == "Store" and UDim2.new(1, 0, 1, -100)) or UDim2.new(1, 0, 1, -68)
+			or (name == "Store" and UDim2.new(1, 0, 1, -130)) or UDim2.new(1, 0, 1, -68)
 		if name == "Store" and (shopState == "idle" or shopState == "error") then reloadShop() end
 		if name == "Character" and not scannedMine then scanMine() end
 		if name == "Game" and not scannedGame then scanGame() end
@@ -3913,7 +4009,61 @@ local function buildInspector()
 
 	-- Store events
 	local sending = false
+	local function setView(view_)
+		storeView = view_
+		setTab("Store")
+	end
+	track(allBtn.MouseButton1Click:Connect(function() setView("All") end))
+	track(myBtn.MouseButton1Click:Connect(function() setView("Mine") end))
+
+	local function selectedUpload()
+		local item = selectedItem
+		if item and item.store and account and item.owner == account.uid then return item end
+		nameLbl.Text = "Tap one of your uploads first"
+		return nil
+	end
+	track(editBtn.MouseButton1Click:Connect(function()
+		local item = selectedUpload()
+		if not item then return end
+		editing = item
+		pubName.Text, pubAuthor.Text, pubId.Text = item.name, item.author, item.id
+		formTitle.Text, sendBtn.Text = "EDIT YOUR UPLOAD", "Save changes"
+		formMsg.Text, formMsg.TextColor3 = "Change the name, author or ID, then save.", COLORS.muted
+		showForm(true)
+	end))
+
+	local armedKey, armedAt, removing = nil, 0, false
+	track(removeBtn.MouseButton1Click:Connect(function()
+		local item = selectedUpload()
+		if not item or removing then return end
+		if armedKey ~= item.key or os.clock() - armedAt > 3 then
+			armedKey, armedAt = item.key, os.clock()
+			removeBtn.Text = "Sure?"
+			return
+		end
+		armedKey, removing = nil, true
+		removeBtn.Text = "Deleting..."
+		local ran, ok, why = pcall(removeUpload, item)
+		removing = false
+		removeBtn.Text = "Delete"
+		if ran and ok then
+			for i = #shop, 1, -1 do
+				if shop[i].key == item.key then table.remove(shop, i) end
+			end
+			selectSeq += 1
+			stopPreviewTrack()
+			selectedId, selectedItem = "", nil
+			nameLbl.Text, idLbl.Text = "Deleted from the Store", "ID: -"
+			if tab == "Store" then render() end
+		else
+			nameLbl.Text = ran and why or "Couldn't delete it"
+		end
+	end))
+
 	track(publishBtn.MouseButton1Click:Connect(function()
+		if editing then pubName.Text = "" end
+		editing = nil
+		formTitle.Text, sendBtn.Text = "PUBLISH TO THE STORE", "Publish"
 		local digits = longestDigits(selectedId ~= "" and selectedId or idBox.Text)
 		pubId.Text = digits
 		if selectedId ~= "" and selectedItem and not selectedItem.store then pubName.Text = v27.displayName(digits, selectedItem.name) end
@@ -3932,6 +4082,13 @@ local function buildInspector()
 		formMsg.Text, formMsg.TextColor3 = msg, ok and COLORS.ok or COLORS.err
 		if ok then
 			pubName.Text = ""
+			if editing then
+				editing = nil
+				selectSeq += 1
+				selectedId, selectedItem = "", nil
+				nameLbl.Text, idLbl.Text = "Changes saved", "ID: -"
+				showForm(false)
+			end
 			shopState = "idle"
 			reloadShop()
 		end
@@ -4009,7 +4166,7 @@ local function buildInspector()
 end
 buildInspector()
 
-log("Curly's Game Creator Animations Importer v29 ready.", "ok")
+log("Curly's Game Creator Animations Importer v30 ready.", "ok")
 if v27.profileLoaded then
 	log("Loaded saved game profile for PlaceId " .. v27.placeKey .. ".", "ok")
 end
