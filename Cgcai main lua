@@ -1,20 +1,3 @@
---[[
-    Curly's Game Creator - Animations Importer v28 (+ Animation Inspector + Community Store)
-    Imports any Roblox animation ID (or catalog emote) into the "Custom Animation Creator" editor.
-
-    How it works
-      1. Reads the animation (AnimationClipProvider -> KeyframeSequenceProvider -> asset contents -> live sampling).
-      2. Keeps only body bones (facial animation and camera tracks are ignored), respects Pose.Weight
-         with sparse-keyframe interpolation, converts between R15 <-> R6 if needed (with joint-axis
-         correction and optional weighted limb blending), applies speed/trim/loop/intensity shaping
-         plus height (Y) and yaw rotation offsets.
-      3. Writes editor poses (DefaultPose * transform) into Workspace.Sequence, so the game's own
-         timeline, Finish and Load work as usual.
-      4. Tracks recent IDs, favorites, per-game (PlaceId) profiles and detects editor rig changes.
-      5. Animation Inspector: Playing / Character / Game / Library tabs with 3D preview and management.
-      6. Community Store (Store tab): publish, search and preview shared animations (Firebase).
-]]
-
 local KSP = game:GetService("KeyframeSequenceProvider")
 local ACP = game:GetService("AnimationClipProvider")
 local Players = game:GetService("Players")
@@ -98,6 +81,42 @@ end)
 local function saveSettings()
 	pcall(function()
 		if writefile then writefile(SETTINGS_FILE, HttpService:JSONEncode(settings)) end
+	end)
+end
+
+-- ============================================================
+--  Animation files live in their own folder (old loose files are moved there)
+-- ============================================================
+local LIB_DIR = ""
+pcall(function()
+	if not makefolder then return end
+	if not (isfolder and isfolder("CurlyAnimations")) then pcall(makefolder, "CurlyAnimations") end
+	if not isfolder or isfolder("CurlyAnimations") then LIB_DIR = "CurlyAnimations/" end
+end)
+
+-- Copy first, delete the old one only after the copy reads back identical
+local function moveToLib(name)
+	if LIB_DIR == "" or not (isfile and readfile and writefile) then return end
+	pcall(function()
+		if not isfile(name) then return end
+		local old = readfile(name)
+		if not isfile(LIB_DIR .. name) then writefile(LIB_DIR .. name, old) end
+		if delfile and readfile(LIB_DIR .. name) == old then delfile(name) end
+	end)
+end
+
+local function libFile(id)
+	local name = "CurlyAnim_" .. tostring(id) .. ".json"
+	moveToLib(name)
+	return LIB_DIR .. name
+end
+
+if listfiles then
+	pcall(function()
+		for _, path in ipairs(listfiles("")) do
+			local name = tostring(path):match("(CurlyAnim_[^/\\]+%.json)$")
+			if name then moveToLib(name) end
+		end
 	end)
 end
 
@@ -225,7 +244,7 @@ do
 	function v27.scanSavedFiles()
 		local out, seen = {}, {}
 		if listfiles then
-			local ok, files = pcall(listfiles, "")
+			local ok, files = pcall(listfiles, LIB_DIR)
 			if ok and type(files) == "table" then
 				for _, path in ipairs(files) do
 					local id = tostring(path):match("CurlyAnim_([^/\\]+)%.json$")
@@ -270,7 +289,7 @@ do
 					dur = 0,
 					count = 0,
 					loop = false,
-					saved = (isfile and isfile("CurlyAnim_" .. f.id .. ".json")) and true or false,
+					saved = (isfile and isfile(libFile(f.id))) and true or false,
 					fav = true,
 				}
 			end
@@ -1218,8 +1237,6 @@ end
 -- ============================================================
 --  Saved-animation library (files in the executor's workspace folder)
 -- ============================================================
-local function libFile(id) return "CurlyAnim_" .. tostring(id) .. ".json" end
-
 local function saveToLibrary(id, samples, meta)
 	if not writefile then return false, "writefile is not supported" end
 	local data = {
@@ -1673,7 +1690,7 @@ label(header, "▶", 11, Color3.new(1, 1, 1), Enum.Font.GothamBold, {
 label(header, "Curly's Game Creator", 13, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 42, 0, 5), Size = UDim2.new(1, -170, 0, 17),
 })
-local subtitle = label(header, "Animations Importer v28", 10, COLORS.muted, Enum.Font.GothamMedium, {
+local subtitle = label(header, "Animations Importer v29", 10, COLORS.muted, Enum.Font.GothamMedium, {
 	Position = UDim2.new(0, 42, 0, 21), Size = UDim2.new(1, -170, 0, 13),
 })
 local closeBtn = button(header, "X", Color3.fromRGB(190, 70, 80), UDim2.fromOffset(26, 26), nil, 12)
@@ -2244,15 +2261,15 @@ do
 	title("BASIC STEPS")
 	text("1. Open the animation editor and pick your rig (R15 or R6).\n2. Paste an animation ID or a catalog emote ID.\n3. Press Import animation.\n4. Preview it with the game's own timeline.\n5. Press the game's Finish button and name it. Use Load to open it again later.")
 	title("ANIMATION INSPECTOR")
-	text("Find animation IDs without leaving the game. Main screen > Animation Inspector.\nPlaying: what your character is playing right now (play an emote and it shows up).\nCharacter: animations stored in your character (walk, idle, jump...).\nGame: animations found in the place. Press Refresh to scan again.\nLibrary: your saved exports/recordings (CurlyAnim_*.json) and favorites. Rename, delete, favorite or import them in one tap.\nTap a row to preview it. Drag the preview to rotate, use - and + to zoom.\nImport: brings it into the editor right away. Use ID: only fills the ID box, so you can change settings first.\nTest on me: plays it on your character; press again to stop. Speed only affects the preview and the test.")
+	text("Find animation IDs without leaving the game. Main screen > Animation Inspector.\nPlaying: what your character is playing right now (play an emote and it shows up).\nCharacter: animations stored in your character (walk, idle, jump...).\nGame: animations found in the place. Press Refresh to scan again.\nLibrary: your saved exports/recordings (CurlyAnim_*.json) and favorites. Rename, delete, favorite or import them in one tap.\nTap a row to preview it. Drag the preview to rotate, use - and + to zoom.\nImport: brings it into the editor right away. Export to file: saves it in your CurlyAnimations folder.\nTest on me: plays it on your character; press again to stop. Speed only affects the preview and the test.")
 	title("COMMUNITY STORE")
-	text("Main screen > Community Store. Type in the search box to find animations by name or author.\nTap one to preview it, then Import or Use ID. Shared recordings are saved to your Library when you import them.\nPublish: press + Publish animation, write a name, your author name and the ID. To share a recording, use the small number that Record character gave you: its keyframes are uploaded too.\nTip: select an animation in Library first and the form fills itself in.\nRefresh reloads the list. Only publish animations that are yours or that you may share. Published entries can't be edited or deleted from here.")
+	text("Main screen > Community Store. Type in the search box to find animations by name or author.\nTap one to preview it: only that one is downloaded. Import or Export to file saves it to your Library.\nPublish: press + Publish animation, write a name, your author name and the ID. Keyframes are uploaded too, so private animations can be previewed. If one can't be read here, export it to file first in the game where it works.\nTip: select an animation in Library first and the form fills itself in.\nRefresh reloads the list. Only publish animations that are yours or that you may share. Published entries can't be edited or deleted from here.")
 	title("WHERE TO USE IT")
 	text("Emote or dance: any animation, Loop On or Off.\nWalk or idle: keep Loop On. The game saves it as a Loop, which is what walk and idle need.\nOne-shot action (wave, punch): turn Loop Off, so it saves as a Single.")
 	title("ID BOX")
 	text("Paste anything: a full link or text with the ID inside. The box keeps only the longest number, which is the ID.")
 	title("PRIVATE ANIMATIONS / OTHER GAMES")
-	text("Some animations (game skins, emotes) only load inside their own game. Open that game, paste the ID and press Export to file.\nIf it still fails, press Record character, play the emote in that game, then press Stop. It is saved under a small ID number.\nLater, in the editor, paste that same ID and press Import. Files are kept in your executor's workspace folder.")
+	text("Some animations (game skins, emotes) only load inside their own game. Open that game, paste the ID and press Export to file.\nIf it still fails, press Record character, play the emote in that game, then press Stop. It is saved under a small ID number.\nLater, in the editor, paste that same ID and press Import. Files are kept in the CurlyAnimations folder inside your executor's workspace.")
 	title("MAIN SCREEN")
 	text("Target rig: Auto follows the editor. Pick R15 or R6 only if Auto guesses wrong.\nSpeed: makes the imported animation faster or slower (1.00x = original).")
 	title("ANIMATION SETTINGS")
@@ -2302,7 +2319,7 @@ resizeCard()
 goPage = function(p)
 	page = p
 	pageBtn.Text = (p == "main") and "Settings" or "Back"
-	subtitle.Text = (p == "main" and "Animations Importer v28") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
+	subtitle.Text = (p == "main" and "Animations Importer v29") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
 	resizeCard()
 end
 track(pageBtn.MouseButton1Click:Connect(function()
@@ -2653,7 +2670,7 @@ local function buildInspector()
 		z.Position = UDim2.new(0.5, 3, 1, y)
 		return x, z
 	end
-	local importNow, useId = pair(-88, "Import", "Use ID", COLORS.accentA)
+	local importNow, exportSel = pair(-88, "Import", "Export to file", COLORS.accentA)
 	local testBtn, speedBtn = pair(-58, "Test on me", "Speed 1x")
 	local copyNum, copyFull = pair(-28, "Copy ID", "Copy rbxasset")
 
@@ -2993,7 +3010,7 @@ local function buildInspector()
 						out[#out + 1] = {
 							key = key, name = v.name, id = longestDigits(v.animId), store = true,
 							hasData = v.hasData == true,
-							extra = "by " .. author .. (v.hasData == true and " · Recording" or ""),
+							extra = "by " .. author .. (v.hasData == true and " · Preview" or ""),
 						}
 					end
 				end
@@ -3052,11 +3069,21 @@ local function buildInspector()
 		return nil
 	end
 
+	-- Downloads only the animation you tap, and keeps a copy so it isn't downloaded again
 	local function fetchRecording(item)
 		if item.samples then return true end
+		local safeKey = tostring(item.key):gsub("[^%w%-_]", "")
+		local cache = LIB_DIR .. "CurlyStore_" .. safeKey .. ".json"
+		if isfile and readfile then
+			pcall(function()
+				if isfile(cache) then item.samples, item.meta = unpackRecording(readfile(cache)) end
+			end)
+			if item.samples then return true end
+		end
 		local ok, text = storeGet("/data/" .. item.key)
 		if not ok or type(text) ~= "string" then return false end
 		item.samples, item.meta = unpackRecording(text)
+		if item.samples and writefile then pcall(writefile, cache, text) end
 		return item.samples ~= nil
 	end
 
@@ -3064,9 +3091,15 @@ local function buildInspector()
 	local function keepRecording(item)
 		if downloaded[item.key] then return downloaded[item.key] end
 		if not fetchRecording(item) then return nil end
-		local n = 1
-		while isfile and isfile(libFile(n)) do n += 1 end
-		if not saveToLibrary(tostring(n), item.samples, item.meta) then return nil end
+		-- Real asset IDs keep their number; recordings take the next free one
+		local n = item.id
+		if #item.id < 6 then
+			n = 1
+			while isfile and isfile(libFile(n)) do n += 1 end
+		end
+		if not (isfile and isfile(libFile(n))) then
+			if not saveToLibrary(tostring(n), item.samples, item.meta) then return nil end
+		end
 		downloaded[item.key] = tostring(n)
 		v27.setName(n, item.name)
 		return downloaded[item.key]
@@ -3083,20 +3116,32 @@ local function buildInspector()
 		if not httpRequest then return false, "This executor can't send requests, so it can't publish." end
 		if os.clock() - lastPublish < 30 then return false, "Wait a few seconds before publishing again." end
 
-		-- Short numbers are local recordings: their keyframes must travel with the entry
-		local packed
-		if #digits < 6 then
-			local samples, meta = loadFromLibrary(digits)
-			if not samples then return false, "There is no recording with that number." end
-			packed = packRecording(samples, meta)
-			if #packed > 200000 then return false, "Recording too big. Record a shorter one." end
+		-- Keyframes always travel with the entry, so private animations can be previewed by everyone
+		local samples, meta = loadFromLibrary(digits)
+		if not samples then
+			if #digits < 6 then return false, "There is no recording with that number." end
+			if busy then return false, "Importer is busy, wait." end
+			busy, cancelFlag = true, false
+			local read, a, b = pcall(fetchSamples, "rbxassetid://" .. digits)
+			busy = false
+			if read then samples, meta = a, b end
+			if not samples then
+				return false, "Couldn't read it here. Open the game where it works, export it to file, then publish."
+			end
 		end
+		local packed
+		for _, limit in ipairs({ 120, 90, 60 }) do
+			packed = packRecording(samples, meta)
+			if limit < 120 then packed = packRecording(reduceSamples(samples, limit, nil), meta) end
+			if #packed <= 200000 then break end
+		end
+		if #packed > 200000 then return false, "Animation too big. Use a shorter one." end
 
 		local key = HttpService:GenerateGUID(false)
 		local payload = {
-			["animations/" .. key] = { name = name, author = author, animId = digits, hasData = packed ~= nil },
+			["animations/" .. key] = { name = name, author = author, animId = digits, hasData = true },
 		}
-		if packed then payload["data/" .. key] = packed end
+		payload["data/" .. key] = packed
 		local ok, res = withTimeout(20, function()
 			return httpRequest({
 				Url = STORE_URL .. "/.json", Method = "PATCH",
@@ -3119,17 +3164,17 @@ local function buildInspector()
 
 		-- Shared recording from the Store: download and preview the keyframes directly
 		if itemObj and itemObj.store and itemObj.hasData then
-			selectedId = ""
+			selectedId = (#itemObj.id >= 6) and ("rbxassetid://" .. itemObj.id) or ""
 			selectedItem = itemObj
 			nameLbl.Text = name
-			idLbl.Text = "Downloading recording..."
+			idLbl.Text = "Downloading animation..."
 			refreshLibBar()
 			task.spawn(function()
 				local ok = fetchRecording(itemObj)
 				if mySeq ~= selectSeq then return end
 				if not ok then idLbl.Text = "Download failed"; return end
 				local rig = itemObj.meta.sourceRig
-				idLbl.Text = "Recording" .. (rig and (" · " .. rig) or "") .. " · " .. itemObj.extra
+				idLbl.Text = ((#itemObj.id >= 6) and ("ID " .. itemObj.id) or "Recording") .. (rig and (" · " .. rig) or "") .. " · " .. itemObj.extra
 				local target = (previewRigMode ~= "AUTO") and previewRigMode or rig or detectTargetRig()
 				if buildPreview(target) and mySeq == selectSeq then playPreviewSamples(itemObj.samples, rig) end
 			end)
@@ -3774,7 +3819,7 @@ local function buildInspector()
 		if testTrack then testTrack:AdjustSpeed(s) end
 	end))
 
-	local function sendToImporter(run)
+	local function sendToImporter()
 		if selectedItem and selectedItem.kfs then nameLbl.Text = "KFS is local — preview only"; return end
 		local item = selectedItem
 		local shared = item and item.store and item.hasData
@@ -3793,14 +3838,51 @@ local function buildInspector()
 		end
 		idBox.Text = digits
 		goPage("main")
-		if run then
-			runBusy(doImport)
+		runBusy(doImport)
+	end
+	track(importNow.MouseButton1Click:Connect(sendToImporter))
+
+	local function exportSelected()
+		local item = selectedItem
+		local shared = item and item.store and item.hasData
+		local kfs = item and item.kfs
+		local digits = longestDigits(selectedId)
+		if digits == "" and not shared and not kfs then nameLbl.Text = "Select an animation first"; return end
+		if not writefile then nameLbl.Text = "This executor can't save files"; return end
+		if busy then nameLbl.Text = "Importer is busy, wait"; return end
+		local title = nameLbl.Text
+		busy, cancelFlag = true, false
+		exportSel.Text = "Exporting..."
+		local ran, result = pcall(function()
+			if shared then return keepRecording(item) end
+			if not kfs and loadFromLibrary(digits) then return digits end
+			local samples, meta
+			if kfs then
+				local n = 1
+				while isfile and isfile(libFile(n)) do n += 1 end
+				digits = tostring(n)
+				samples, meta = extractFromSequence(kfs)
+			else
+				stopTest()
+				samples, meta = fetchSamples("rbxassetid://" .. digits)
+			end
+			if not samples or #samples == 0 or not saveToLibrary(digits, samples, meta) then return nil end
+			v27.setName(digits, title)
+			v27.addRecent(digits, v27.displayName(digits), (meta and meta.sourceRig) or "?")
+			return digits
+		end)
+		busy = false
+		exportSel.Text = "Export to file"
+		if ran and result then
+			nameLbl.Text = "Saved as ID " .. result
+			log("Exported to " .. libFile(result), "ok")
+			if tab == "Library" then scanLib(); render() end
 		else
-			setStatus("ID ready. Adjust the settings and press Import.", "ok")
+			nameLbl.Text = "Couldn't export it (private to another game?)"
+			if not ran then log("Export: " .. tostring(result), "warn") end
 		end
 	end
-	track(importNow.MouseButton1Click:Connect(function() sendToImporter(true) end))
-	track(useId.MouseButton1Click:Connect(function() sendToImporter(false) end))
+	track(exportSel.MouseButton1Click:Connect(exportSelected))
 
 	track(testBtn.MouseButton1Click:Connect(function()
 		if testTrack then stopTest(); return end
@@ -3927,7 +4009,7 @@ local function buildInspector()
 end
 buildInspector()
 
-log("Curly's Game Creator Animations Importer v28 ready.", "ok")
+log("Curly's Game Creator Animations Importer v29 ready.", "ok")
 if v27.profileLoaded then
 	log("Loaded saved game profile for PlaceId " .. v27.placeKey .. ".", "ok")
 end
