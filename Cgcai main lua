@@ -1,4 +1,4 @@
-local KSP = game:GetService("KeyframeSequenceProvider")
+local2 KSP = game:GetService("KeyframeSequenceProvider")
 local ACP = game:GetService("AnimationClipProvider")
 local Players = game:GetService("Players")
 local WS = game:GetService("Workspace")
@@ -1782,7 +1782,7 @@ label(header, "▶", 11, Color3.new(1, 1, 1), Enum.Font.GothamBold, {
 label(header, "Curly's Game Creator", 13, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 42, 0, 5), Size = UDim2.new(1, -170, 0, 17),
 })
-local subtitle = label(header, "Animations Importer v31", 10, COLORS.muted, Enum.Font.GothamMedium, {
+local subtitle = label(header, "Animations Importer v32", 10, COLORS.muted, Enum.Font.GothamMedium, {
 	Position = UDim2.new(0, 42, 0, 21), Size = UDim2.new(1, -170, 0, 13),
 })
 local closeBtn = button(header, "X", Color3.fromRGB(190, 70, 80), UDim2.fromOffset(26, 26), nil, 12)
@@ -2367,7 +2367,7 @@ do
 	title("ANIMATION INSPECTOR")
 	text("Find animation IDs without leaving the game. Main screen > Animation Inspector.\nPlaying: what your character is playing right now (play an emote and it shows up).\nCharacter: animations stored in your character (walk, idle, jump...).\nGame: animations found in the place. Press Refresh to scan again.\nLibrary: your saved exports/recordings (CurlyAnim_*.json) and favorites. Rename, delete, favorite or import them in one tap.\nTap a row to preview it. Drag the preview to rotate, use - and + to zoom.\nImport: brings it into the editor right away. Export to file: saves it in your CurlyAnimations folder.\nTest on me: plays it on your character; press again to stop. Speed only affects the preview and the test.")
 	title("COMMUNITY STORE")
-	text("Main screen > Community Store. Type in the search box to find animations by name or author.\nTap one to preview it: only that one is downloaded. Import or Export to file saves it to your Library.\nPublish: press + Publish animation, write a name, your author name and the ID. Keyframes are uploaded too, so private animations can be previewed. If one can't be read here, export it to file first in the game where it works.\nTip: select an animation in Library first and the form fills itself in.\nRefresh reloads the list. Only publish animations that are yours or that you may share. My uploads shows what you published: tap one, then Edit or Delete. Ownership is stored in CurlyAnimImporter_account.json: don't delete or share that file.")
+	text("Main screen > Community Store. Type in the search box to find animations by name or author.\nTap one to preview it: only that one is downloaded. Import or Export to file saves it to your Library.\nPublish: press + Publish animation, write a name and the ID. Your Roblox username is added automatically. Keyframes are uploaded too, so private animations can be previewed. If one can't be read here, export it to file first in the game where it works.\nTip: select an animation in Library first and the form fills itself in.\nRefresh reloads the list. Only publish animations that are yours or that you may share. My uploads shows what you published: tap one, then Edit or Delete. Ownership is stored in CurlyAnimImporter_account.json: don't delete or share that file.")
 	title("WHERE TO USE IT")
 	text("Emote or dance: any animation, Loop On or Off.\nWalk or idle: keep Loop On. The game saves it as a Loop, which is what walk and idle need.\nOne-shot action (wave, punch): turn Loop Off, so it saves as a Single.")
 	title("ID BOX")
@@ -2425,7 +2425,7 @@ resizeCard()
 goPage = function(p)
 	page = p
 	pageBtn.Text = (p == "main") and "Settings" or "Back"
-	subtitle.Text = (p == "main" and "Animations Importer v31") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
+	subtitle.Text = (p == "main" and "Animations Importer v32") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
 	resizeCard()
 end
 track(pageBtn.MouseButton1Click:Connect(function()
@@ -2817,7 +2817,11 @@ local function buildInspector()
 	end
 	local formTitle = label(form, "PUBLISH TO THE STORE", 11, COLORS.muted, Enum.Font.GothamBold, { Size = UDim2.new(1, 0, 0, 16) })
 	local pubName = formBox(22, "Animation name (max 40)")
-	local pubAuthor = formBox(62, "Your name (max 30)")
+	-- Author is always the Roblox username of this account; it can't be typed
+	local username = lp and lp.Name or "Anon"
+	local pubAuthor = formBox(62, "")
+	pubAuthor.Text, pubAuthor.TextEditable = "Uploaded by: @" .. username, false
+	pubAuthor.TextColor3 = COLORS.muted
 	local pubId = formBox(102, "Animation ID or recording number")
 	local sendBtn = button(form, "Publish", COLORS.accentA, UDim2.new(0.5, -4, 0, 32), nil, 12)
 	sendBtn.Position = UDim2.new(0, 0, 0, 144)
@@ -3316,11 +3320,9 @@ local function buildInspector()
 	local function publish()
 		local target = editing
 		local name = pubName.Text:match("^%s*(.-)%s*$")
-		local author = pubAuthor.Text:match("^%s*(.-)%s*$")
+		local author = username
 		local digits = longestDigits(pubId.Text)
-		if author == "" then author = "Anon" end
 		if name == "" or #name > 40 then return false, "Write a name (max 40 characters)." end
-		if #author > 30 then return false, "Author name is too long (max 30)." end
 		if digits == "" or #digits > 20 then return false, "Write a valid ID." end
 		if not target and os.clock() - lastPublish < 30 then return false, "Wait a few seconds before publishing again." end
 		local token, err = signIn()
@@ -4139,9 +4141,9 @@ local function buildInspector()
 		local item = selectedUpload()
 		if not item then return end
 		editing = item
-		pubName.Text, pubAuthor.Text, pubId.Text = item.name, item.author, item.id
+		pubName.Text, pubId.Text = item.name, item.id
 		formTitle.Text, sendBtn.Text = "EDIT YOUR UPLOAD", "Save changes"
-		formMsg.Text, formMsg.TextColor3 = "Change the name, author or ID, then save.", COLORS.muted
+		formMsg.Text, formMsg.TextColor3 = "Change the name or ID, then save.", COLORS.muted
 		showForm(true)
 	end))
 
@@ -4279,7 +4281,7 @@ local function buildInspector()
 end
 buildInspector()
 
-log("Curly's Game Creator Animations Importer v31 ready.", "ok")
+log("Curly's Game Creator Animations Importer v32 ready.", "ok")
 if v27.profileLoaded then
 	log("Loaded saved game profile for PlaceId " .. v27.placeKey .. ".", "ok")
 end
