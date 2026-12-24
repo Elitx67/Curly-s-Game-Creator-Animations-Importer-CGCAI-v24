@@ -1,3 +1,20 @@
+--[[
+    Curly's Game Creator - Animations Importer v30 (+ Animation Inspector + Community Store)
+    Imports any Roblox animation ID (or catalog emote) into the "Custom Animation Creator" editor.
+
+    How it works
+      1. Reads the animation (AnimationClipProvider -> KeyframeSequenceProvider -> asset contents -> live sampling).
+      2. Keeps only body bones (facial animation and camera tracks are ignored), respects Pose.Weight
+         with sparse-keyframe interpolation, converts between R15 <-> R6 if needed (with joint-axis
+         correction and optional weighted limb blending), applies speed/trim/loop/intensity shaping
+         plus height (Y) and yaw rotation offsets.
+      3. Writes editor poses (DefaultPose * transform) into Workspace.Sequence, so the game's own
+         timeline, Finish and Load work as usual.
+      4. Tracks recent IDs, favorites, per-game (PlaceId) profiles and detects editor rig changes.
+      5. Animation Inspector: Playing / Character / Game / Library tabs with 3D preview and management.
+      6. Community Store (Store tab): publish, search and preview shared animations (Firebase).
+]]
+
 local KSP = game:GetService("KeyframeSequenceProvider")
 local ACP = game:GetService("AnimationClipProvider")
 local Players = game:GetService("Players")
