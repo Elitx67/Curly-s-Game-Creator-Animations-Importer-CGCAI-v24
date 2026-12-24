@@ -1,4 +1,4 @@
-local2 KSP = game:GetService("KeyframeSequenceProvider")
+local KSP = game:GetService("KeyframeSequenceProvider")
 local ACP = game:GetService("AnimationClipProvider")
 local Players = game:GetService("Players")
 local WS = game:GetService("Workspace")
