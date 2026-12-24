@@ -33,8 +33,10 @@ local ALIASES = {
 	LeftHip = "LeftUpperLeg", LeftKnee = "LeftLowerLeg", LeftAnkle = "LeftFoot",
 	RightHip = "RightUpperLeg", RightKnee = "RightLowerLeg", RightAnkle = "RightFoot",
 }
+local CAMERA_NAMES = { camera = true, cam = true, camerapart = true, camerabone = true, campart = true }
 local function partName(n)
 	if R15_NAMES[n] or R6_NAMES[n] then return n end
+	if CAMERA_NAMES[n:lower()] then return "Camera" end
 	return ALIASES[n]   -- nil for anything that isn't a body bone (face, camera, props...)
 end
 
@@ -62,6 +64,7 @@ local DEFAULTS = {
 	loopMode = "ON", priority = "AUTO",
 	maxKeyframes = 0, optimize = false, fixAxes = true, blendR6Limbs = true, mirror = false,
 	offsetY = 0, yawOffset = 0,
+	easing = "SOURCE", easeDir = "SOURCE", retroFps = 0, cameraMode = "AUTO",
 	accent = "Indigo", scale = 1,
 }
 local settings = {}
@@ -129,7 +132,7 @@ local v27 = {
 	profileKeys = {
 		"rig", "speed", "intensity", "loopMode", "priority", "fixAxes",
 		"blendR6Limbs", "mirror", "optimize", "maxKeyframes", "offsetY",
-		"yawOffset", "sourceRig",
+		"yawOffset", "sourceRig", "easing", "easeDir", "retroFps", "cameraMode",
 	},
 	data = { v = 1, recent = {}, favorites = {}, profiles = {}, libNames = {} },
 	onChange = {},
@@ -509,6 +512,12 @@ end
 -- ============================================================
 -- Fills missing bone entries in sparse KeyframeSequences by linearly interpolating between
 -- surrounding weighted keyframes and holding edge poses, preventing snaps back to rest.
+-- ease = { boneName = { styleName, directionName } }, only for poses that aren't Linear/Out
+local function isHeld(sample, bone)
+	local e = sample.ease and sample.ease[bone]
+	return e ~= nil and e[1] == "Constant"
+end
+
 local function fillMissingBones(samples, names)
 	local nSamples = #samples
 	if nSamples < 2 then return end
@@ -530,7 +539,13 @@ local function fillMissingBones(samples, names)
 				local span = tb - ta
 				for i = ia + 1, ib - 1 do
 					local alpha = (span > 0) and (samples[i].time - ta) / span or 0
+					local e = samples[ia].ease and samples[ia].ease[bone]
+					if isHeld(samples[ia], bone) then alpha = 0 end
 					samples[i].data[bone] = ca:Lerp(cb, alpha)
+					if e then
+						samples[i].ease = samples[i].ease or {}
+						samples[i].ease[bone] = e
+					end
 				end
 			end
 			local lastIdx = keys[#keys]
@@ -552,7 +567,7 @@ local function extractFromSequence(seq)
 	local names, samples = {}, {}
 	local allNames, allSamples = {}, {}
 	for _, kf in ipairs(kfs) do
-		local data, allData = {}, {}
+		local data, allData, ease = {}, {}, {}
 		-- Poses are nested (HumanoidRootPart > LowerTorso > ...), so read all descendants.
 		-- Only body bones are kept: facial animation and camera tracks are ignored.
 		for _, p in ipairs(kf:GetDescendants()) do
@@ -561,6 +576,8 @@ local function extractFromSequence(seq)
 				if n then
 					allData[n] = p.CFrame
 					allNames[n] = true
+					local style, dir = p.EasingStyle.Name, p.EasingDirection.Name
+					if style ~= "Linear" then ease[n] = { style, dir } end
 					if p.Weight > 0 then
 						data[n] = p.CFrame
 						names[n] = true
@@ -568,8 +585,8 @@ local function extractFromSequence(seq)
 				end
 			end
 		end
-		table.insert(samples, { time = kf.Time, data = data })
-		table.insert(allSamples, { time = kf.Time, data = allData })
+		table.insert(samples, { time = kf.Time, data = data, ease = ease })
+		table.insert(allSamples, { time = kf.Time, data = allData, ease = ease })
 	end
 	-- Fallback if a clip stored every pose with Weight = 0.
 	if next(names) == nil and next(allNames) ~= nil then
@@ -640,8 +657,8 @@ local function readTransforms(rig)
 	local result = {}
 	for _, m in ipairs(rig:GetDescendants()) do
 		if m:IsA("Motor6D") and m.Part1 then
-			local name = m.Part1.Name
-			if R15_NAMES[name] or R6_NAMES[name] then result[name] = m.Transform end
+			local name = partName(m.Part1.Name)
+			if name and (R15_NAMES[name] or R6_NAMES[name] or name == "Camera") then result[name] = m.Transform end
 		end
 	end
 	return result
@@ -872,6 +889,7 @@ local function mapR15ToR6(d)
 	if d.LowerTorso and d.UpperTorso then torso = d.LowerTorso * d.UpperTorso
 	else torso = d.UpperTorso or d.LowerTorso end
 	return {
+		Camera = d.Camera,
 		Head = d.Head,
 		Torso = torso,
 		["Left Arm"] = combineLimb(d.LeftUpperArm, d.LeftLowerArm, d.LeftHand),
@@ -882,7 +900,7 @@ local function mapR15ToR6(d)
 end
 
 local function mapR6ToR15(d)
-	local out, id = { Head = d.Head }, CFrame.new()
+	local out, id = { Head = d.Head, Camera = d.Camera }, CFrame.new()
 	if d.Torso then out.LowerTorso = d.Torso; out.UpperTorso = id end
 	for _, side in ipairs({ "Left", "Right" }) do
 		local arm, leg = d[side .. " Arm"], d[side .. " Leg"]
@@ -915,7 +933,7 @@ local function frameError(a, b, s)
 	local worst, id = 0, CFrame.new()
 	for name, cf in pairs(s.data) do
 		local x, y = a.data[name] or id, b.data[name] or id
-		local d = poseDiff(x:Lerp(y, alpha), cf)
+		local d = poseDiff(x:Lerp(y, isHeld(a, name) and 0 or alpha), cf)
 		if d > worst then worst = d end
 	end
 	return worst
@@ -971,13 +989,22 @@ local function sampleAt(samples, t)
 			local data = {}
 			for name, x in pairs(a.data) do
 				local y = b.data[name]
-				data[name] = y and x:Lerp(y, alpha) or x
+				data[name] = (y and not isHeld(a, name)) and x:Lerp(y, alpha) or x
 			end
 			for name, y in pairs(b.data) do if not data[name] then data[name] = y end end
 			return data
 		end
 	end
 	return samples[n].data
+end
+
+local function easeAt(samples, t)
+	local found = samples[1].ease
+	for _, s in ipairs(samples) do
+		if s.time > t then break end
+		found = s.ease
+	end
+	return found
 end
 
 local function shapeSamples(samples)
@@ -987,28 +1014,28 @@ local function shapeSamples(samples)
 	if dur > 0 and (settings.trimStart > 0 or settings.trimEnd > 0) and settings.trimStart + settings.trimEnd < 100 then
 		local a = t0 + dur * settings.trimStart / 100
 		local b = t1 - dur * settings.trimEnd / 100
-		local out = { { time = a, data = sampleAt(samples, a) } }
+		local out = { { time = a, data = sampleAt(samples, a), ease = easeAt(samples, a) } }
 		for _, s in ipairs(samples) do
 			if s.time > a and s.time < b then out[#out + 1] = s end
 		end
-		out[#out + 1] = { time = b, data = sampleAt(samples, b) }
+		out[#out + 1] = { time = b, data = sampleAt(samples, b), ease = easeAt(samples, b) }
 		samples = out
 	end
 	local base = samples[1].time
 	local list = {}
-	for i, s in ipairs(samples) do list[i] = { time = s.time - base, data = s.data } end
+	for i, s in ipairs(samples) do list[i] = { time = s.time - base, data = s.data, ease = s.ease } end
 	samples = list
 
 	if settings.reverse then
 		local T, r = samples[#samples].time, {}
-		for i = #samples, 1, -1 do r[#r + 1] = { time = T - samples[i].time, data = samples[i].data } end
+		for i = #samples, 1, -1 do r[#r + 1] = { time = T - samples[i].time, data = samples[i].data, ease = samples[math.max(i - 1, 1)].ease } end
 		samples = r
 	end
 	local n = #samples
 	if n > 1 and settings.pingpong then
 		local T, out = samples[n].time, {}
 		for i = 1, n do out[i] = samples[i] end
-		for i = n - 1, 1, -1 do out[#out + 1] = { time = T + (T - samples[i].time), data = samples[i].data } end
+		for i = n - 1, 1, -1 do out[#out + 1] = { time = T + (T - samples[i].time), data = samples[i].data, ease = samples[i].ease } end
 		samples = out
 	elseif n > 1 and settings.seamless then
 		-- Crossfade the tail into the first pose so the last frame equals the first one
@@ -1028,7 +1055,7 @@ local function shapeSamples(samples)
 				for name, f in pairs(first) do
 					if d[name] == nil then d[name] = id:Lerp(f, w) end
 				end
-				out[i] = { time = sm.time, data = d }
+				out[i] = { time = sm.time, data = d, ease = sm.ease }
 			else
 				out[i] = sm
 			end
@@ -1042,8 +1069,8 @@ local function shapeSamples(samples)
 		local k, id, out = settings.intensity, CFrame.new(), {}
 		for i, s in ipairs(samples) do
 			local d = {}
-			for name, cf in pairs(s.data) do d[name] = id:Lerp(cf, k) end
-			out[i] = { time = s.time, data = d }
+			for name, cf in pairs(s.data) do d[name] = (name == "Camera") and cf or id:Lerp(cf, k) end
+			out[i] = { time = s.time, data = d, ease = s.ease }
 		end
 		samples = out
 	end
@@ -1053,11 +1080,49 @@ end
 -- ============================================================
 --  Writing Workspace.Sequence
 -- ============================================================
-local function mkPose(parent, name, cf)
+-- Retro look: fixed frame rate, each pose is held until the next one. The extra "hold"
+-- keyframe keeps it stepped even if the game ignores the easing style.
+local function retroSamples(samples, fps)
+	local T = samples[#samples].time
+	if T <= 0 then return samples end
+	local out, step = {}, 1 / fps
+	for i = 0, math.ceil(T * fps - 0.001) - 1 do
+		local t = i * step
+		local data = sampleAt(samples, t)
+		out[#out + 1] = { time = t, data = data }
+		local hold = math.min((i + 1) * step, T) - 0.001
+		if hold > t + 0.0005 then out[#out + 1] = { time = hold, data = data } end
+	end
+	out[#out + 1] = { time = T, data = samples[#samples].data }
+	return out
+end
+
+-- Easing of the source bone that ended up as this target bone
+local function easeFor(ease, bone, src, target)
+	if not ease then return nil end
+	local name = settings.mirror and swapSide(bone) or bone
+	if src == "R15" and target == "R6" then
+		if name == "Torso" then return ease.LowerTorso or ease.UpperTorso end
+		local side, limb = name:match("^(%a+) (%a+)$")
+		if side then return ease[side .. "Upper" .. limb] end
+	elseif src == "R6" and target == "R15" then
+		if name == "LowerTorso" then return ease.Torso end
+		local side = name:match("^Left") or name:match("^Right")
+		if side and (name:find("Arm") or name:find("Hand")) then return ease[side .. " Arm"] end
+		if side and (name:find("Leg") or name:find("Foot")) then return ease[side .. " Leg"] end
+	end
+	return ease[name]
+end
+
+local function mkPose(parent, name, cf, style, dir)
 	local p = Instance.new("Pose")
 	p.Name = name; p.CFrame = cf; p.Weight = 1
 	p.EasingStyle = Enum.PoseEasingStyle.Linear
 	p.EasingDirection = Enum.PoseEasingDirection.Out
+	pcall(function()
+		if style then p.EasingStyle = Enum.PoseEasingStyle[style] end
+		if dir then p.EasingDirection = Enum.PoseEasingDirection[dir] end
+	end)
 	p.Parent = parent
 end
 
@@ -1147,9 +1212,26 @@ local function writeSequence(samples, meta, targetType)
 		log("Keyframe limit (smart, keeps key moments): " .. before .. " -> " .. #samples, "info")
 	end
 
+	local retro = settings.retroFps > 0 and #samples > 1
+	if retro then
+		local before = #samples
+		samples = retroSamples(samples, settings.retroFps)
+		log("Retro " .. settings.retroFps .. " FPS: " .. before .. " -> " .. #samples .. " keyframes", "info")
+	end
+
 	if #samples == 0 then
 		error("No keyframes to write.", 0)
 	end
+
+	-- A camera that never moves isn't animated
+	local cameraMoves = false
+	if settings.cameraMode ~= "OFF" then
+		for _, s in ipairs(samples) do
+			local c = s.data.Camera
+			if c and c.Position.Magnitude + angleOf(c.Rotation) > 0.001 then cameraMoves = true; break end
+		end
+	end
+	log(cameraMoves and "Camera animation found: importing it" or "No camera animation", "info")
 
 	local seq = WS:FindFirstChild("Sequence")
 	if not seq or not seq:IsA("KeyframeSequence") then
@@ -1203,13 +1285,23 @@ local function writeSequence(samples, meta, targetType)
 			for boneName, rest in pairs(dp) do
 				local pose
 				if boneName == "Camera" then
-					pose = cameraCF or rest
+					if cameraMoves then
+						pose = converted.Camera and (rest * converted.Camera) or nil
+					elseif written == 1 or settings.cameraMode == "ALL" then
+						pose = cameraCF or rest
+					end
 				elseif converted[boneName] then
 					pose = toEditor(converted[boneName], boneName, bones)
 				else
 					pose = rest
 				end
-				mkPose(kf, boneName, pose)
+				if pose then
+					local e = easeFor(s.ease, boneName, src, targetType)
+					local style = (settings.easing ~= "SOURCE" and settings.easing) or (e and e[1])
+					local dir = (settings.easeDir ~= "SOURCE" and settings.easeDir) or (e and e[2])
+					if retro then style = "Constant" end
+					mkPose(kf, boneName, pose, style, dir)
+				end
 			end
 		end
 	end)
@@ -1250,7 +1342,7 @@ local function saveToLibrary(id, samples, meta)
 			for k = 1, #c do c[k] = math.floor(c[k] * 100000 + 0.5) / 100000 end
 			d[name] = c
 		end
-		data.samples[i] = { t = sm.time, d = d }
+		data.samples[i] = { t = sm.time, d = d, e = (sm.ease and next(sm.ease)) and sm.ease or nil }
 	end
 	local ok, res = pcall(function()
 		writefile(libFile(id), HttpService:JSONEncode(data))
@@ -1267,7 +1359,7 @@ local function loadFromLibrary(id)
 		for i, sm in ipairs(data.samples) do
 			local d = {}
 			for name, c in pairs(sm.d) do d[name] = CFrame.new(table.unpack(c)) end
-			out[i] = { time = sm.t, data = d }
+			out[i] = { time = sm.t, data = d, ease = type(sm.e) == "table" and sm.e or nil }
 		end
 		local m = { sourceRig = data.sourceRig, Loop = data.loop }
 		if data.priority then
@@ -1690,7 +1782,7 @@ label(header, "▶", 11, Color3.new(1, 1, 1), Enum.Font.GothamBold, {
 label(header, "Curly's Game Creator", 13, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 42, 0, 5), Size = UDim2.new(1, -170, 0, 17),
 })
-local subtitle = label(header, "Animations Importer v30", 10, COLORS.muted, Enum.Font.GothamMedium, {
+local subtitle = label(header, "Animations Importer v31", 10, COLORS.muted, Enum.Font.GothamMedium, {
 	Position = UDim2.new(0, 42, 0, 21), Size = UDim2.new(1, -170, 0, 13),
 })
 local closeBtn = button(header, "X", Color3.fromRGB(190, 70, 80), UDim2.fromOffset(26, 26), nil, 12)
@@ -2091,6 +2183,18 @@ local function addStepper(text, key, stepVal, minVal, maxVal, wrap, fmt)
 	track(val.MouseButton1Click:Connect(function() settings[key] = 0; refresh(); saveSettings() end))
 end
 
+sectionTitle("STYLE AND CAMERA")
+addCycle("Retro 8-bit (FPS)", "retroFps", { 0, 6, 8, 12, 15 }, function(v) return v == 0 and "Off" or tostring(v) end)
+addCycle("Easing style", "easing", { "SOURCE", "Linear", "Constant", "Cubic", "Bounce", "Elastic" }, function(v)
+	return v == "SOURCE" and "Source" or v
+end)
+addCycle("Easing direction", "easeDir", { "SOURCE", "In", "Out", "InOut" }, function(v)
+	return v == "SOURCE" and "Source" or v
+end)
+addCycle("Camera keyframes", "cameraMode", { "AUTO", "ALL", "OFF" }, function(v)
+	return v == "AUTO" and "Auto" or (v == "ALL" and "Every" or "Off")
+end)
+
 sectionTitle("CONVERSION")
 addToggle("Fix R15 / R6 joint axes", "fixAxes")
 addToggle("Blend R15 elbows/knees into R6", "blendR6Limbs")
@@ -2274,6 +2378,8 @@ do
 	text("Target rig: Auto follows the editor. Pick R15 or R6 only if Auto guesses wrong.\nSpeed: makes the imported animation faster or slower (1.00x = original).")
 	title("ANIMATION SETTINGS")
 	text("Loop: On, Off, or copy the original.\nPriority: how strongly it overrides other animations. Leave on Auto.\nMirror: swaps left and right.\nReverse: plays it backwards.\nPing-pong: forward then backward, good for idles.\nSeamless loop: crossfades the last part into the first pose so loops don't jump. Blend length sets how long that fade is.\nIntensity: 50% to 150%, makes movements smaller or bigger.\nTrim start/end: cuts a part off the beginning or end.")
+	title("RETRO, EASING AND CAMERA")
+	text("Retro 8-bit: choose a low FPS (8 is a good start) for a choppy, old-game look. Import again after changing it.\nEasing style / direction: Source copies the original; the others force it on every pose.\nCamera keyframes: Auto imports camera movement only if the animation has it; otherwise the camera gets just the first keyframe. Every writes it on all frames. Off never imports camera movement. Cameras moved by a game's own scripts can't be imported.")
 	title("CONVERSION AND KEYFRAMES")
 	text("Fix R15 / R6 joint axes: keep On. It stops limbs from twisting when converting between rigs.\nBlend R15 elbows/knees into R6: mixes part of lower-arm/leg and hand/foot rotation into R6 limbs for more expressive poses.\nHeight offset (Y) / Turn (Yaw): shifts the whole animation up/down or rotates it around Y (tap the value to reset to 0).\nAnimation rig override: use only if the animation looks twisted and Auto picked the wrong rig.\nRemove redundant keyframes: drops only frames that a straight line between neighbours already reproduces, so detail stays.\nKeyframe limit: use if the game freezes or lags on long animations. It keeps the important moments (impacts, direction changes, pauses) and drops the rest.")
 	title("RECENT IDS, FAVORITES & PROFILES")
@@ -2319,7 +2425,7 @@ resizeCard()
 goPage = function(p)
 	page = p
 	pageBtn.Text = (p == "main") and "Settings" or "Back"
-	subtitle.Text = (p == "main" and "Animations Importer v30") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
+	subtitle.Text = (p == "main" and "Animations Importer v31") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
 	resizeCard()
 end
 track(pageBtn.MouseButton1Click:Connect(function()
@@ -3059,7 +3165,10 @@ local function buildInspector()
 				for k = 1, #c do c[k] = math.floor(c[k] * 1000 + 0.5) / 1000 end
 				d[part] = c
 			end
-			data.samples[i] = { t = math.floor(sm.time * 1000 + 0.5) / 1000, d = d }
+			data.samples[i] = {
+				t = math.floor(sm.time * 1000 + 0.5) / 1000, d = d,
+				e = (sm.ease and next(sm.ease)) and sm.ease or nil,
+			}
 		end
 		return HttpService:JSONEncode(data)
 	end
@@ -3075,9 +3184,13 @@ local function buildInspector()
 				assert(t and t >= last and t <= 120, "bad time")
 				last = t
 				for part, c in pairs(sm.d) do
-					if (R15_NAMES[part] or R6_NAMES[part]) and #c == 12 then d[part] = CFrame.new(table.unpack(c)) end
+					if (R15_NAMES[part] or R6_NAMES[part] or part == "Camera") and #c == 12 then d[part] = CFrame.new(table.unpack(c)) end
 				end
-				out[i] = { time = t, data = d }
+				local ease = {}
+				for part, e in pairs(type(sm.e) == "table" and sm.e or {}) do
+					if type(e) == "table" and type(e[1]) == "string" and type(e[2]) == "string" then ease[part] = { e[1], e[2] } end
+				end
+				out[i] = { time = t, data = d, ease = ease }
 			end
 			local m = { Loop = data.loop == true }
 			if data.sourceRig == "R15" or data.sourceRig == "R6" then m.sourceRig = data.sourceRig end
@@ -4166,7 +4279,7 @@ local function buildInspector()
 end
 buildInspector()
 
-log("Curly's Game Creator Animations Importer v30 ready.", "ok")
+log("Curly's Game Creator Animations Importer v31 ready.", "ok")
 if v27.profileLoaded then
 	log("Loaded saved game profile for PlaceId " .. v27.placeKey .. ".", "ok")
 end
