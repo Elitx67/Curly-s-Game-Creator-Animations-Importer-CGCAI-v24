@@ -739,7 +739,7 @@ end
 local function fromProviders(id)
 	-- 1) AnimationClipProvider
 	local ok1, clip = withTimeout(20, function() return ACP:GetAnimationClipAsync(id) end)
-	if not ok1 and clip == "timeout" then log("AnimationClipProvider timed out", "warn") end
+	if not ok1 then log("AnimationClipProvider failed: " .. tostring(clip), "warn") end
 	if ok1 and clip then
 		if clip:IsA("KeyframeSequence") then
 			local s, meta = extractFromSequence(clip)
@@ -752,7 +752,7 @@ local function fromProviders(id)
 	end
 	-- 2) KeyframeSequenceProvider (also converts curve animations)
 	local ok2, seq = withTimeout(20, function() return KSP:GetKeyframeSequenceAsync(id) end)
-	if not ok2 and seq == "timeout" then log("KeyframeSequenceProvider timed out", "warn") end
+	if not ok2 then log("KeyframeSequenceProvider failed: " .. tostring(seq), "warn") end
 	if ok2 and seq then
 		local s, meta = extractFromSequence(seq)
 		seq:Destroy()
@@ -787,6 +787,21 @@ local function resolveAsset(id)
 	return seqs, ids, objs
 end
 
+-- Roblox sometimes rejects a download when requests come too close together: try again
+local function fromProvidersRetry(id)
+	for attempt = 1, 3 do
+		local s, meta = fromProviders(id)
+		if s then return s, meta end
+		checkCancel()
+		if attempt < 3 then
+			log("Download failed, retrying (" .. (attempt + 1) .. "/3)", "warn")
+			task.wait(attempt)
+			checkCancel()
+		end
+	end
+	return nil
+end
+
 local function fetchSamples(id)
 	local static = nil   -- first result that had no motion (used only if nothing better exists)
 	local function consider(s, meta)
@@ -797,7 +812,7 @@ local function fetchSamples(id)
 		return nil
 	end
 
-	local s, meta = consider(fromProviders(id))
+	local s, meta = consider(fromProvidersRetry(id))
 	if s then return s, meta end
 	checkCancel()
 
@@ -814,7 +829,7 @@ local function fetchSamples(id)
 		for _, innerId in ipairs(ids) do
 			checkCancel()
 			log("Trying inner animation " .. innerId, "info")
-			local s1, m1 = consider(fromProviders(innerId))
+			local s1, m1 = consider(fromProvidersRetry(innerId))
 			if s1 then return s1, m1 end
 		end
 		for _, seq in ipairs(seqs) do
@@ -1782,7 +1797,7 @@ label(header, "▶", 11, Color3.new(1, 1, 1), Enum.Font.GothamBold, {
 label(header, "Curly's Game Creator", 13, COLORS.text, Enum.Font.GothamBold, {
 	Position = UDim2.new(0, 42, 0, 5), Size = UDim2.new(1, -170, 0, 17),
 })
-local subtitle = label(header, "Animations Importer v32", 10, COLORS.muted, Enum.Font.GothamMedium, {
+local subtitle = label(header, "Animations Importer v33", 10, COLORS.muted, Enum.Font.GothamMedium, {
 	Position = UDim2.new(0, 42, 0, 21), Size = UDim2.new(1, -170, 0, 13),
 })
 local closeBtn = button(header, "X", Color3.fromRGB(190, 70, 80), UDim2.fromOffset(26, 26), nil, 12)
@@ -2425,7 +2440,7 @@ resizeCard()
 goPage = function(p)
 	page = p
 	pageBtn.Text = (p == "main") and "Settings" or "Back"
-	subtitle.Text = (p == "main" and "Animations Importer v32") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
+	subtitle.Text = (p == "main" and "Animations Importer v33") or (p == "settings" and "Settings") or (p == "inspector" and "Animation Inspector") or "How to use"
 	resizeCard()
 end
 track(pageBtn.MouseButton1Click:Connect(function()
@@ -2530,8 +2545,17 @@ end
 
 track(importBtn.MouseButton1Click:Connect(function()
 	if busy then
-		cancelFlag = true
-		importBtn.Text = "Cancelling..."
+		if importBtn.Text == "Tap again to cancel" then
+			cancelFlag = true
+			importBtn.Text = "Cancelling..."
+		elseif importBtn.Text == "Cancel" then
+			importBtn.Text = "Tap again to cancel"
+			task.delay(2, function()
+				if busy and importBtn.Parent and importBtn.Text == "Tap again to cancel" then importBtn.Text = "Cancel" end
+			end)
+		else
+			setStatus("Wait for the current task to finish.", "warn")
+		end
 		return
 	end
 	runBusy(doImport)
@@ -3302,7 +3326,7 @@ local function buildInspector()
 			if busy then return nil, "Importer is busy, wait." end
 			busy, cancelFlag = true, false
 			local read, a, b = pcall(fetchSamples, "rbxassetid://" .. digits)
-			busy = false
+			busy, cancelFlag = false, false
 			if read then samples, meta = a, b end
 			if not samples then
 				return nil, "Couldn't read it here. Open the game where it works, export it to file, then publish."
@@ -4082,7 +4106,7 @@ local function buildInspector()
 			v27.addRecent(digits, v27.displayName(digits), (meta and meta.sourceRig) or "?")
 			return digits
 		end)
-		busy = false
+		busy, cancelFlag = false, false
 		exportSel.Text = "Export to file"
 		if ran and result then
 			nameLbl.Text = "Saved as ID " .. result
@@ -4281,7 +4305,7 @@ local function buildInspector()
 end
 buildInspector()
 
-log("Curly's Game Creator Animations Importer v32 ready.", "ok")
+log("Curly's Game Creator Animations Importer v33 ready.", "ok")
 if v27.profileLoaded then
 	log("Loaded saved game profile for PlaceId " .. v27.placeKey .. ".", "ok")
 end
